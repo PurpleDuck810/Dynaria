@@ -97,11 +97,72 @@ python scripts/generate_v11.py \
 python scripts/validate_xml.py outputs/MySong_GIGA145.xml
 ```
 
+## Python 推理 API
+
+在仓库根目录运行以下示例。传入本地音频即可在内存中获取三面音符。无需启动 WebUI，写出 XML 是可选步骤。请按实际音频调整文件路径、BPM 和首拍偏移。
+
+```python
+from pathlib import Path
+from src.inference import GenerationConfig, generate_chart
+
+audio = Path("song.mp3")
+config = GenerationConfig(
+    bpm=182, offset_sec=1.298, difficulty=14.5,
+    start_bar=16, end_bar=24, left_region="MIXER", right_region="PAD",
+    side_density=1.0, chord_bias=-0.05, triple_bias=-0.10,
+    enable_midi=True, max_fingers=4, max_chord=3,
+)
+result = generate_chart(audio, config, progress=lambda value, msg: print(f"{value:.0%} {msg}"))
+for face, notes in result.events.items():
+    print(face, len(notes))
+result.write_xml(Path("outputs/section.xml"), title=audio.stem)
+```
+
+- `bpm <= 0` 自动估算 BPM。`offset_sec=None` 自动对齐，显式传入 `0` 会保留零偏移。导出使用 `result.offset_sec`，声学特征单独使用 `result.feature_offset_sec`。
+- `start_bar` 和 `end_bar` 使用当前 Dynaria 的 **0 基、左闭右开** 全曲小节坐标。上例 `[16, 24)` 对应从 1 开始计数的第 17 至 24 小节。省略两个参数生成整曲。选段仍基于全曲提取特征。
+- `result.events` 按 `front`、`left`、`right` 分组。`time` 和长条的 `end_time` 保留全曲小节坐标，`pos` 是 CMap 左边缘，`wid` 是完整宽度。恒定 4/4 拍时，音频秒数为 `result.offset_sec + time * 240 / result.bpm`。
+- `style="AUTO"` 根据侧板自动匹配原型，`"DEFAULT"` 选通用原型。命令行原有的 `--style DEFAULT` 仍采用自动匹配。WebUI 保留原有参数默认值和等效 BPM 换算。
+
+对接 DyNode 时可直接传入 **1 基、左闭右开** 的小节范围和毫秒偏移。`from_dynode` 会将输入换算为内部坐标，`to_dynode` 返回与 `--dynode-compat --output-json` 相同的字典，无需手动调整小节编号、中心位置或侧面显示宽度。字段说明见 [DyNode 接口文档](docs/DYNODE_INTEGRATION.md)。
+
+```python
+editor_config = GenerationConfig.from_dynode(
+    bpm=182, offset_ms=1298, start_bar=17, end_bar=25, difficulty=14.5,
+    left_region="MIXER", right_region="PAD", side_density=1.0,
+    chord_bias=-0.05, triple_bias=-0.10, enable_midi=True,
+)
+payload = generate_chart(audio, editor_config).to_dynode(audio.stem)
+print(payload["meta"]["total_notes"])
+```
+
+同一首歌反复调参时，可以保留模型和音频缓存。每首歌应使用独立目录，替换音频后请更换缓存路径。以下代码沿用首个示例的 `audio` 和 `config`。
+
+```python
+from dataclasses import replace
+from src.inference import AudioCache, load_models, prepare_audio
+
+folder = Path("workspace_cache/my_song_v1")
+cache = AudioCache(folder / "stems", folder / "mert.npz", folder / "midi.npz")
+prepare_audio(audio, cache)  # 可选预热。启用 MIDI 时会在生成阶段补齐 MIDI 缓存。
+models = load_models(config.difficulty)
+for temperature in (0.70, 0.85):
+    options = replace(config, temperature=temperature)
+    result = generate_chart(audio, options, models=models, cache=cache)
+    print(temperature, len(result.events["front"]))
+```
+
+未传 `models` 时按定数自动选择通用或 GIGA 模型。显式传入后会复用这套权重，跨越 13.5 的分界时可重新调用 `load_models`。未传 `cache` 时使用临时文件。生成调用是同步的，建议同一进程串行推理。使用自定义权重时请仅加载可信来源的检查点。
+
+运行 `python -m unittest discover -s tests -v` 可检查选段、偏移和缓存逻辑。设置环境变量 `DYNARIA_TEST_AUDIO` 指向一段本地测试音频（建议至少 12 秒）后，同一命令还会执行包含分轨、MERT、MIDI、模型推理和 XML 校验的集成测试。
+
 ## 目录结构
 
 ```text
 Dynaria/
 ├── src/
+│   ├── inference.py             # CLI、WebUI 和 Python 调用共用的推理入口
+│   ├── decode_v11.py            # 三面滑窗预测与正面骨架解码
+│   ├── dynode.py                # CMap 事件转 DyNode JSON 结构
 │   ├── model_v11_unified.py     # 阶段一：三面统一联合架构 (TCN + BiGRU + 真实CFG)
 │   ├── model_v04_layout.py      # 阶段二：感知侧板事件级自回归 Transformer
 │   ├── front_features.py        # MERT 线性插值对齐 + 28维乐句自相似与宏观特征
