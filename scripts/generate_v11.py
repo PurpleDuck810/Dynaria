@@ -95,6 +95,7 @@ def main() -> None:
     parser.add_argument("--layout-ckpt", type=Path, default=ROOT_DIR / "models" / "v11_layout_best.pt")
     parser.add_argument("--critic-ckpt", type=Path, default=ROOT_DIR / "models" / "v11_hitsound_critic.pt", help="虚拟打击音效听审模型权重")
     parser.add_argument("--disable-critic", action="store_true", help="关闭虚拟打击音效听审后处理")
+    parser.add_argument("--no-bpm-fold", action="store_true", help="禁用极端 BPM（>280 或 <70）的 2^k 自动折算保护层")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
     if args.output is None and args.output_json is None:
@@ -112,6 +113,7 @@ def main() -> None:
         chain_scale=args.chain_scale, temperature=args.temperature, cfg_scale=args.cfg_scale,
         enable_midi=args.enable_midi, dynamic_weights=args.dynamic_weights, gain_schedule=args.gain_schedule,
         enable_critic=not args.disable_critic,
+        auto_fold_extreme_bpm=not args.no_bpm_fold,
     )
     if bar_index_base == 1:
         config = GenerationConfig.from_dynode(offset_ms=args.offset_ms, offset_sec=args.offset, **options)

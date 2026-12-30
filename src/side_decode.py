@@ -387,7 +387,16 @@ def decode_v07_sides(
         if free_fingers <= 0:
             stats["suppressed_finger_limit"] += int(cand_l) + int(cand_r)
             continue
-        if cand_l and cand_r and free_fingers == 1:
+        # V1.2.1 三面同刻齐发（F+L+R）限流：非大段落整拍头严禁三面乱糊多指，大幅提升目测可读性与可玩性
+        is_triface_attempt = (f_load >= 1) and cand_l and cand_r
+        allow_triface = False
+        if is_triface_attempt:
+            if (t % (grid_div * 2) == 0) and sc_l >= 0.62 and sc_r >= 0.62:
+                allow_triface = True
+            elif l_reg == REGION_TO_ID["PAD"] and r_reg == REGION_TO_ID["PAD"] and (t % grid_div == 0) and sc_l >= 0.58 and sc_r >= 0.58:
+                allow_triface = True
+
+        if cand_l and cand_r and (free_fingers == 1 or (is_triface_attempt and not allow_triface)):
             # 仅剩 1 根空闲手指：按正面出键位置的人体工学偏向异侧空手；
             # V1.2 新增强拍 PAD 保护：在 1/4 正拍（底鼓/军鼓）上若一侧为 MIXER 另一侧为 PAD，
             # 避免低优先级 MIXER 连扫尾音把高价值 PAD 重击挤掉！

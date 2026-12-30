@@ -720,6 +720,52 @@ def refine_v05_skeleton(
     return refined, stats
 
 
+def compute_extreme_bpm_fold(
+    bpm: float,
+    lo_normal: float = 70.0,
+    hi_normal: float = 280.0,
+) -> Tuple[float, float]:
+    """仅对极端 BPM（>280 如 2024/20000，或 <70 如 30）按严格 2^k 折算回正常推理区间 [130, 260] / [110, 220]。
+
+    - 常规 [70, 280] BPM 原样返回 (bpm, 1.0)，保留用户常规 ×2 提速创作自由度；
+    - 极端 BPM 在推理期折算，导出 XML/JSON 时将小节号无损乘回 bar_export_scale，物理落点 0.0ms 偏差。
+    """
+    b = float(bpm)
+    if b <= 0.0:
+        return b, 1.0
+    scale = 1.0
+    if b > hi_normal:
+        while b > 260.0 and scale < 65536.0:
+            b *= 0.5
+            scale *= 2.0
+    elif b < lo_normal:
+        while b < 110.0 and scale > (1.0 / 1024.0):
+            b *= 2.0
+            scale *= 0.5
+    return b, scale
+
+
+def scale_face_events_bars(
+    face_events: Dict[str, List[Dict]],
+    bar_scale: float,
+) -> Dict[str, List[Dict]]:
+    """将三面事件的小节起止时间按 bar_scale 无损缩放还原至用户原始 BPM 坐标系。"""
+    if abs(float(bar_scale) - 1.0) <= 1e-9:
+        return face_events
+    s = float(bar_scale)
+    out: Dict[str, List[Dict]] = {}
+    for face, evs in face_events.items():
+        scaled = []
+        for ev in evs:
+            ne = dict(ev)
+            ne["time"] = round(float(ev["time"]) * s, 6)
+            if "end_time" in ev:
+                ne["end_time"] = round(float(ev["end_time"]) * s, 6)
+            scaled.append(ne)
+        out[face] = scaled
+    return out
+
+
 def estimate_accurate_bpm(audio_path: str) -> float:
     """高精度全曲 BPM 估算器（解决 librosa 默认 beat_track 4/3x、1.5x 谐波误判与离散 tempogram 量化偏差）。
 

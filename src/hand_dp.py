@@ -138,6 +138,7 @@ class HandStateMachine:
         self.last_any_bin = -1
         self.last_any_time = -10.0
         self.last_any_type = ""
+        self.recent_taps: List[Tuple[float, int]] = []  # V1.2.1: 记录近 110ms 内全部蓝键（含多押每一颗）防高速微纵连
         self.chord_used_bins: List[int] = []
         self.chord_time = -10.0
 
@@ -218,20 +219,20 @@ class HandStateMachine:
             if cross_mask.any():
                 mask = cross_mask
 
-        # 3. 物理防误触超高速同位微纵连（<125ms 单手同位 Tap->Tap 或 <95ms 跨手贴脸同位 Tap->Tap）
-        if note_type == "NORMAL" and not allow_jack and not is_chord_sibling:
+        # 3. 物理防误触超高速同位微纵连（V1.2.1 升级：追踪近 105ms 全部蓝键含多押，彻底消除 210+ BPM 粘手微纵连）
+        if note_type == "NORMAL" and not allow_jack:
             dt_same = t_now - self.last_time[hand]
-            if 0.015 < dt_same < 0.125 and self.last_note_type[hand] == "NORMAL":
+            if 0.015 < dt_same < 0.130 and self.last_note_type[hand] == "NORMAL":
                 pb = self.pos_bin[hand]
                 jack_mask = mask.copy()
-                jack_mask[max(0, pb - 2) : min(NUM_POS_BINS, pb + 3)] = False
+                jack_mask[max(0, pb - 3) : min(NUM_POS_BINS, pb + 4)] = False
                 if jack_mask.any():
                     mask = jack_mask
-            dt_any = t_now - self.last_any_time
-            if 0.015 < dt_any < 0.095 and self.last_any_type == "NORMAL" and self.last_any_bin >= 0:
-                ab = self.last_any_bin
+            recent_close = [rb for rt, rb in self.recent_taps if 0.015 < (t_now - rt) < 0.105]
+            if recent_close:
                 jack_any_mask = mask.copy()
-                jack_any_mask[max(0, ab - 2) : min(NUM_POS_BINS, ab + 3)] = False
+                for ab in recent_close:
+                    jack_any_mask[max(0, ab - 3) : min(NUM_POS_BINS, ab + 4)] = False
                 if jack_any_mask.any():
                     mask = jack_any_mask
 
@@ -277,6 +278,9 @@ class HandStateMachine:
         self.last_any_bin = pos_bin
         self.last_any_time = t_now
         self.last_any_type = "HOLD" if is_hold else note_type
+        if (not is_hold) and note_type == "NORMAL":
+            self.recent_taps = [(rt, rb) for rt, rb in self.recent_taps if (t_now - rt) <= 0.120]
+            self.recent_taps.append((t_now, pos_bin))
         if is_hold:
             self.hold_until[hand] = max(self.hold_until[hand], end_sec - 0.02)
             self.hold_pos_bin[hand] = pos_bin

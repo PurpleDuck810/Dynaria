@@ -40,6 +40,7 @@ from src.onset_refine import (
     apply_physical_stem_gains,
     build_dynamic_gain_curve,
     cleanup_chain_sandwiches,
+    compute_extreme_bpm_fold,
     compute_waveform_onset_curve,
     diversify_phrase_chords,
     enforce_two_finger_solvability,
@@ -48,6 +49,7 @@ from src.onset_refine import (
     estimate_calibrated_nps,
     guard_hold_tail_clearance,
     refine_v05_skeleton,
+    scale_face_events_bars,
 )
 from src.pattern_grammar import detect_buildup_bars, plan_inference_grammar_sequence
 from src.side_decode import (
@@ -96,6 +98,7 @@ class GenerationConfig:
     gain_schedule: str = ""
     stem_gains: tuple[float, float, float, float] = (1.0, 1.0, 1.0, 1.0)
     max_bars: Optional[int] = None
+    auto_fold_extreme_bpm: bool = True
 
     @classmethod
     def from_dynode(
@@ -335,12 +338,37 @@ def generate_chart(
     if bpm <= 0:
         bpm = estimate_accurate_bpm(str(audio_path))
         log(f"[高精度自动检测] BPM = {bpm:.2f}")
+
+    # V1.2.1 极端 BPM 推理保护层（仅拦截 >280 或 <70 的极端 BPM；常规 70~280 完全原样透传）
+    export_bpm = float(bpm)
+    infer_bpm, bpm_export_scale = (compute_extreme_bpm_fold(export_bpm) if config.auto_fold_extreme_bpm else (export_bpm, 1.0))
+    infer_cfg = config
+    if abs(bpm_export_scale - 1.0) > 1e-6:
+        op_txt = f"÷{int(round(bpm_export_scale))}" if bpm_export_scale > 1.0 else f"×{int(round(1.0 / bpm_export_scale))}"
+        log(
+            f"[极端BPM推理保护] 输入 BPM={export_bpm:.2f} 超出常规区 -> 按 {op_txt} 折算至 {infer_bpm:.2f} BPM 推理，"
+            f"导出时无损还原至 {export_bpm:.2f} BPM"
+        )
+        infer_cfg = replace(
+            config,
+            start_bar=(None if config.start_bar is None else config.start_bar / bpm_export_scale),
+            end_bar=(None if config.end_bar is None else config.end_bar / bpm_export_scale),
+            max_bars=(None if config.max_bars is None else max(1, int(math.ceil(config.max_bars / bpm_export_scale)))),
+        )
+
     with tempfile.TemporaryDirectory() as tmp:
         temp = Path(tmp)
         if cache is None:
             cache = AudioCache(temp / "stems", temp / "mert.npz")
         prepare_audio(audio_path, cache, device=models.device, progress=progress)
-        result = _generate(audio_path, config, models, cache, bpm, temp, progress, log)
+        result = _generate(audio_path, infer_cfg, models, cache, infer_bpm, temp, progress, log)
+    if abs(bpm_export_scale - 1.0) > 1e-6:
+        result = replace(
+            result,
+            events=scale_face_events_bars(result.events, bpm_export_scale),
+            bpm=export_bpm,
+            config=config,
+        )
     _report(progress, 1.0, "生成完成")
     return result
 

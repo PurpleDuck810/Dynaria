@@ -472,9 +472,9 @@ def build_ui() -> gr.Blocks:
         else "当前推理设备：**CPU通用模式**（首次导入新歌需1–2分钟分轨，之后同曲调参秒出；装有N卡可双击「可选_开启N卡GPU加速.bat」）"
     )
 
-    with gr.Blocks(title="Dynaria V1.2.0 — Dynamix 三面统一 AI 辅助写谱助手") as demo:
+    with gr.Blocks(title="Dynaria V1.2.1 — Dynamix 三面统一 AI 辅助写谱助手") as demo:
         gr.Markdown(
-            f"# Dynaria V1.2.0 — Dynamix 三面统一 AI 辅助写谱助手\n"
+            f"# Dynaria V1.2.1 — Dynamix 三面统一 AI 辅助写谱助手\n"
             f"基于`HTDemucs`四轨81维特征 + `MERT-v1-95M` + `UnifiedOnsetV11`（V1.2全能/GIGA专精）+ 虚拟打击音效听审`HitsoundCritic` + 感知侧板`FrontLayoutV11`（DPO对齐）。{device_badge}"
         )
 
