@@ -1,4 +1,4 @@
-"""Dynaria V1.2.0 — Dynamix 三面统一 AI 辅助写谱助手（中文 WebUI）。
+"""Dynaria V1.2.2 — Dynamix 三面统一 AI 辅助写谱助手（中文 WebUI）。
 
 核心能力：
 - 阶段一 UnifiedOnsetV11 三面统一联合模型（Lv.13.5+ 自动路由 GIGA 14–15 专精权重与 +1/32 红滑键头）
@@ -398,7 +398,7 @@ def generate_chart_action(
     info_json = {
         "musicName": f"{song_name} (Dynaria草稿)",
         "musicComposer": "Unknown",
-        "noterName": "Dynaria V1.1.6",
+        "noterName": "Dynaria V1.2.2",
         "musicFile": f"music{audio_path.suffix.lower()}",
         "difficulties": {diff_name: str(int(round(difficulty)))},
     }
@@ -472,9 +472,9 @@ def build_ui() -> gr.Blocks:
         else "当前推理设备：**CPU通用模式**（首次导入新歌需1–2分钟分轨，之后同曲调参秒出；装有N卡可双击「可选_开启N卡GPU加速.bat」）"
     )
 
-    with gr.Blocks(title="Dynaria V1.2.1 — Dynamix 三面统一 AI 辅助写谱助手") as demo:
+    with gr.Blocks(title="Dynaria V1.2.2 — Dynamix 三面统一 AI 辅助写谱助手") as demo:
         gr.Markdown(
-            f"# Dynaria V1.2.1 — Dynamix 三面统一 AI 辅助写谱助手\n"
+            f"# Dynaria V1.2.2 — Dynamix 三面统一 AI 辅助写谱助手\n"
             f"基于`HTDemucs`四轨81维特征 + `MERT-v1-95M` + `UnifiedOnsetV11`（V1.2全能/GIGA专精）+ 虚拟打击音效听审`HitsoundCritic` + 感知侧板`FrontLayoutV11`（DPO对齐）。{device_badge}"
         )
 

@@ -53,9 +53,11 @@ from src.onset_refine import (
 )
 from src.pattern_grammar import detect_buildup_bars, plan_inference_grammar_sequence
 from src.side_decode import (
+    apply_dual_mixer_front_relief,
     apply_front_side_handshake,
     decode_crash_side_events,
     decode_v07_sides,
+    shape_dual_mixer_choreography,
     shape_mixer_anti_afk_trajectories,
 )
 
@@ -498,6 +500,18 @@ def _generate(
                 f"反放置展开={ch_stats['front_afk_chains_expanded']}"
             )
     front_events, _ = cleanup_chain_sandwiches(front_events, bpm, min_chain_run=3)
+    if config.left_region == "MIXER" and config.right_region == "MIXER":
+        front_events, dm_relief = apply_dual_mixer_front_relief(
+            front_events, left_events, right_events,
+            front_type_probs=preds["front_type"], grid_div=grid_div, bpm=bpm,
+        )
+        if any(dm_relief.values()):
+            log(
+                f"[双MIXER双手协同终审] 齐扫窗={dm_relief['dual_sweep_windows']}段 | "
+                f"释放正面冲突={dm_relief['front_notes_relieved']}颗 | "
+                f"剪除孤立突袭/锁手滑键={dm_relief['isolated_sim_pruned'] + dm_relief['mixer_handlock_pruned']}颗 | "
+                f"正面领地避让={dm_relief['front_territory_clamped']}颗"
+            )
     front_events, hs_stats = apply_front_side_handshake(
         front_events, left_events, right_events,
         front_type_probs=preds["front_type"], grid_div=grid_div,
@@ -854,15 +868,24 @@ def _decode_sides(
     # - MIXER+PAD 中真实单侧 PAD 中位数 0.79~1.15 NPS（Lv.13≈0.76, Lv.14.5≈0.98）
     # - PAD+PAD 中单侧 PAD 保持均衡舒适区间（Lv.13≈0.62, Lv.14.5≈0.78）
     is_mix_plus_pad = (len(pad_probs) == 1) and (len(mix_probs) == 1)
+    is_dual_mixer = (config.left_region == "MIXER") and (config.right_region == "MIXER")
     if is_mix_plus_pad:
         per_pad_nps = float(np.clip(0.48 + max(0.0, config.difficulty - 10.0) * 0.11, 0.45, 1.15)) * float(config.side_density)
     else:
         per_pad_nps = float(np.clip(0.36 + max(0.0, config.difficulty - 10.0) * 0.095, 0.32, 0.92)) * float(config.side_density)
-    per_mix_nps = float(np.clip(0.38 + max(0.0, config.difficulty - 10.0) * 0.12, 0.35, 1.15)) * float(config.side_density)
-    mix_lo = 0.36 if config.difficulty < 13.5 else 0.46
     th_pad = _calibrate_side_th(pad_probs, per_pad_nps * len(pad_probs) * active_dur * 1.18, False, 0.28, 0.84) if pad_probs else 0.45
-    th_mix = _calibrate_side_th(mix_probs, per_mix_nps * len(mix_probs) * active_dur * 0.95, True, mix_lo, 0.90) if mix_probs else 0.50
-    log(f"[自适应侧面阈值] th_pad={th_pad:.3f} | th_mix={th_mix:.3f}")
+
+    if is_dual_mixer:
+        # V1.2.2 双 MIXER 专精阈值校准：用联合抗对冲信号对齐人工双滑板总密度（中位 2.65~3.83 NPS）
+        p_mix_joint = np.clip(np.maximum(p_l_any, p_r_any) + 0.30 * np.minimum(p_l_any, p_r_any), 0.0, 1.0)
+        total_dual_mix_nps = float(np.clip(1.95 + max(0.0, config.difficulty - 10.0) * 0.28, 1.75, 3.65)) * float(config.side_density)
+        th_mix = _calibrate_side_th([p_mix_joint], total_dual_mix_nps * active_dur * 0.56, True, 0.24, 0.90)
+        log(f"[自适应侧面阈值·双MIXER专精] th_mix={th_mix:.3f} | 目标总滑轨密度≈{total_dual_mix_nps:.2f} NPS")
+    else:
+        per_mix_nps = float(np.clip(0.38 + max(0.0, config.difficulty - 10.0) * 0.12, 0.35, 1.15)) * float(config.side_density)
+        mix_lo = 0.36 if config.difficulty < 13.5 else 0.46
+        th_mix = _calibrate_side_th(mix_probs, per_mix_nps * len(mix_probs) * active_dur * 0.95, True, mix_lo, 0.90) if mix_probs else 0.50
+        log(f"[自适应侧面阈值] th_pad={th_pad:.3f} | th_mix={th_mix:.3f}")
 
     side_preds_compat = {
         "l_tp": preds["left_type"], "r_tp": preds["right_type"],
@@ -885,6 +908,12 @@ def _decode_sides(
     right_events, r_mix_stats = shape_mixer_anti_afk_trajectories(
         right_events, config.right_region, stem_feats_raw, grid_div=grid_div, midi_pitch_curve=midi_pc,
     )
+    if is_dual_mixer:
+        left_events, right_events, dm_choreo = shape_dual_mixer_choreography(left_events, right_events)
+        log(
+            f"[双MIXER对称编排] 同向齐扫={dm_choreo['parallel_sweeps']}段 | 镜像波={dm_choreo['mirror_sweeps']}段 | "
+            f"宽红落点={dm_choreo['wide_landings']}处 | 大跳宽锚点={dm_choreo['wide_jump_accents']}处"
+        )
     mix_broken = l_mix_stats["mixer_afk_runs_broken"] + r_mix_stats["mixer_afk_runs_broken"]
     mix_shaped = l_mix_stats["mixer_runs_shaped"] + r_mix_stats["mixer_runs_shaped"]
     if mix_shaped > 0:

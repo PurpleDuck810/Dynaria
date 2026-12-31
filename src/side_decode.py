@@ -229,6 +229,7 @@ def decode_v07_sides(
     front_holds = np.zeros(t_len, dtype=np.int32)
     front_pos_sum = np.zeros(t_len, dtype=np.float32)
     front_pos_cnt = np.zeros(t_len, dtype=np.int32)
+    front_tap_steps: List[int] = []
 
     for ev in front_events:
         s_idx = int(round(float(ev["time"]) * grid_div))
@@ -239,12 +240,30 @@ def decode_v07_sides(
         front_hits[s_idx] += 1
         front_pos_sum[s_idx] += pos
         front_pos_cnt[s_idx] += 1
-        if str(ev["type"]).upper() == "HOLD":
+        etype = str(ev["type"]).upper()
+        if etype == "NORMAL":
+            front_tap_steps.append(s_idx)
+        if etype == "HOLD":
             e_idx = min(t_len - 1, max(s_idx, int(round(float(ev.get("end_time", ev["time"])) * grid_div))))
             if e_idx > s_idx:
                 front_holds[s_idx + 1 : e_idx + 1] += 1
                 front_pos_sum[s_idx + 1 : e_idx + 1] += pos
                 front_pos_cnt[s_idx + 1 : e_idx + 1] += 1
+
+    # 预计算正面双手锁死掩码：仅锁「双/三押和弦、Hold+Tap、以及连续 >=5 颗高速 1/16+ 蓝键交互流」；
+    # 单手可滑的正面 CHAIN 不锁死双手，允许异侧单滑板正常配合（由领地保护分左右手防拧麻花）
+    front_two_hands_locked = np.zeros(t_len, dtype=bool)
+    chord_steps = np.where((front_hits + front_holds) >= 2)[0]
+    for cs in chord_steps:
+        front_two_hands_locked[max(0, cs - 2) : min(t_len, cs + 3)] = True
+    if len(front_tap_steps) >= 5:
+        uniq_f = sorted(set(front_tap_steps))
+        run_s = 0
+        for i in range(1, len(uniq_f) + 1):
+            if i == len(uniq_f) or (uniq_f[i] - uniq_f[i - 1]) > 3:
+                if (i - run_s) >= 5:
+                    front_two_hands_locked[max(0, uniq_f[run_s] - 1) : min(t_len, uniq_f[i - 1] + 2)] = True
+                run_s = i
 
     if two_finger_mode:
         max_fingers = 2
@@ -266,6 +285,61 @@ def decode_v07_sides(
         raw_r = int((p_any_r >= eff_th_pad).sum())
         if max(raw_l, raw_r) >= 12 and min(raw_l, raw_r) < 0.60 * max(raw_l, raw_r):
             use_dual_pad_balance = True
+
+    # V1.2.2 双 MIXER（MIXER/MIXER）专精解码：
+    # 复刻人工高口碑双滑板谱核心范式（如 Xenokega《A Philosophical Wanderer》及 84 张真谱统计）：
+    # 1. 抗 50/50 概率对冲（Joint Anti-Hedge）：两侧对冲拆分置信度时，用联合信号保留真实滑轨节奏；
+    # 2. 2 小节乐句重心制（Primary Anchor vs Opposite Pivot）：每 2 小节指定一侧为重心侧承接 1/16 连扫，
+    #    对侧作支点侧在正拍/强拍落干脆点缀，段间平滑交接以保左右对称度 0.80~0.95；
+    # 3. 高潮双侧齐扫窗（Climax Dual-Sweep）：在全曲能量最强的 ~15–20% 小节开放双侧同步齐扫（避开正面黄条），
+    #    后续由 apply_dual_mixer_front_relief 腾出正面呼吸感（对齐人工 97.3% 双扫空正准则）。
+    is_dual_mixer = (l_reg == REGION_TO_ID["MIXER"]) and (r_reg == REGION_TO_ID["MIXER"])
+    if is_dual_mixer:
+        # 双 MIXER 下联合抗对冲与齐扫会放大召回，适度收紧迟滞门槛以精准落在 3.0~4.2 NPS 人类黄金区间
+        eff_th_mix = float(np.clip(th_mixer * 0.96 / (scale ** 0.55), 0.20, 0.80))
+        eff_th_mix_sustain = float(np.clip(eff_th_mix * 0.76, 0.16, 0.64))
+    p_mix_joint = np.clip(np.maximum(p_any_l, p_any_r) + 0.30 * np.minimum(p_any_l, p_any_r), 0.0, 1.0)
+    num_bars_total = max(1, (t_len + grid_div - 1) // grid_div)
+    is_climax_bar = np.zeros(num_bars_total, dtype=bool)
+    if is_dual_mixer:
+        bar_q80 = np.zeros(num_bars_total, dtype=np.float32)
+        bar_both = np.zeros(num_bars_total, dtype=np.float32)
+        for b_i in range(num_bars_total):
+            st_b = b_i * grid_div
+            ed_b = min(t_len, st_b + grid_div)
+            seg_j = p_mix_joint[st_b:ed_b:3]
+            if len(seg_j) > 0:
+                bar_q80[b_i] = float(np.percentile(seg_j, 80))
+                bar_both[b_i] = float(np.minimum(p_any_l[st_b:ed_b:3], p_any_r[st_b:ed_b:3]).mean())
+        active_bars = bar_q80[bar_q80 >= eff_th_mix * 0.85]
+        if len(active_bars) >= 4:
+            climax_th = max(eff_th_mix * 1.02, float(np.percentile(active_bars, 84)))
+            raw_climax = (bar_q80 >= climax_th) | (
+                (bar_both >= eff_th_mix * 0.58) & (bar_q80 >= eff_th_mix * 0.94)
+            )
+            # 仅当本小节正面长条占比 >= 45% 时才整小节禁用齐扫；零星短长条交由逐帧 has_front_hold 与后处理精准避让
+            for b_i in range(num_bars_total):
+                st_b = b_i * grid_div
+                ed_b = min(t_len, st_b + grid_div)
+                if raw_climax[b_i] and int((front_holds[st_b:ed_b] > 0).sum()) >= int(grid_div * 0.45):
+                    raw_climax[b_i] = False
+            # 控制节奏呼吸：连续齐扫最多 2 小节，其后至少留 3 小节常规重心/支点段落（目标 simLR ≈ 14~22%）
+            consec = 0
+            cooldown = 0
+            for b_i in range(num_bars_total):
+                if cooldown > 0:
+                    cooldown -= 1
+                    continue
+                if raw_climax[b_i]:
+                    is_climax_bar[b_i] = True
+                    consec += 1
+                    if consec >= 2:
+                        consec = 0
+                        cooldown = 3
+                else:
+                    if consec > 0:
+                        cooldown = 2
+                    consec = 0
 
     def _is_candidate(p_any: np.ndarray, reg_id: int, t: int, prev_t: int = -999) -> Tuple[bool, float]:
         if reg_id == REGION_TO_ID["NONE"]:
@@ -301,11 +375,16 @@ def decode_v07_sides(
     l_prev_slot: Optional[int] = None
     r_prev_slot: Optional[int] = None
     last_pad_side = "right"
+    cur_phrase_idx = -1
+    anchor_side = "left"
+    l_pivot_prev_t, r_pivot_prev_t = -999, -999
     stats = {
         "suppressed_finger_limit": 0,
         "ergonomic_tiebreak": 0,
         "mixer_isolated_pruned": 0,
         "dual_pad_balanced": 0,
+        "dual_mixer_climax_steps": 0,
+        "dual_mixer_anchor_rescued": 0,
     }
 
     for t in range(t_len):
@@ -326,6 +405,7 @@ def decode_v07_sides(
         min_gap_r = 2 if r_reg == REGION_TO_ID["MIXER"] else 6
         l_avail = not (t <= l_busy_until + 3 or (t - l_prev_t) < min_gap_l)
         r_avail = not (t <= r_busy_until + 3 or (t - r_prev_t) < min_gap_r)
+        is_dual_sweep_step = False
 
         if use_dual_pad_balance:
             cand_j, sc_j = _is_candidate(p_pad_joint, REGION_TO_ID["PAD"], t)
@@ -371,6 +451,75 @@ def decode_v07_sides(
                         cand_r, sc_r = True, sc_j
                         last_pad_side = "right"
                 stats["dual_pad_balanced"] += 1
+        elif is_dual_mixer:
+            # 每 2 小节更新一次重心侧（Primary Anchor），自然交接左右手并保持整体对称
+            phrase_idx = t // (grid_div * 2)
+            if phrase_idx != cur_phrase_idx:
+                cur_phrase_idx = phrase_idx
+                p_st = phrase_idx * grid_div * 2
+                p_ed = min(t_len, p_st + grid_div * 2)
+                ml = float(p_any_l[p_st:p_ed].mean()) if p_ed > p_st else 0.0
+                mr = float(p_any_r[p_st:p_ed].mean()) if p_ed > p_st else 0.0
+                bal = float(np.clip((len(right_events) - len(left_events)) * 0.032, -0.52, 0.52))
+                parity = 0.22 if (phrase_idx % 2 == 0) else -0.22
+                anchor_side = "left" if ((ml - mr) * 1.15 + parity + bal) >= 0.0 else "right"
+
+            cand_l, cand_r = False, False
+            sc_l, sc_r = float(p_any_l[t]), float(p_any_r[t])
+            cur_bar_idx = min(num_bars_total - 1, t // grid_div)
+            has_front_hold = int(front_holds[lo_f:hi_f].max()) > 0
+            in_climax = bool(is_climax_bar[cur_bar_idx]) and (not has_front_hold)
+
+            if in_climax:
+                cand_j, sc_j = _is_candidate(p_mix_joint, REGION_TO_ID["MIXER"], t, max(l_prev_t, r_prev_t))
+                if cand_j:
+                    if l_avail and r_avail:
+                        cand_l, cand_r = True, True
+                        sc_l, sc_r = max(sc_l, sc_j), max(sc_r, sc_j)
+                        is_dual_sweep_step = True
+                        stats["dual_mixer_climax_steps"] += 1
+                    elif anchor_side == "left" and l_avail:
+                        cand_l, sc_l = True, max(sc_l, sc_j)
+                    elif r_avail:
+                        cand_r, sc_r = True, max(sc_r, sc_j)
+            else:
+                # 常规段：若正面已双手锁死（双/三押或高速1/16+流），本帧让位给正面，绝不强插侧面滑板卡手
+                if bool(front_two_hands_locked[t]):
+                    stats["suppressed_finger_limit"] += 1
+                    continue
+                # 重心侧跑联合抗对冲 1/16 滑轨，对侧支点仅在 1/4 正拍且正面空闲时点缀（严禁常规段双侧+正面三手齐发）
+                if anchor_side == "left":
+                    cand_a, sc_a = _is_candidate(p_mix_joint, REGION_TO_ID["MIXER"], t, l_prev_t)
+                    if cand_a and l_avail:
+                        cand_l = True
+                        if sc_l < eff_th_mix:
+                            stats["dual_mixer_anchor_rescued"] += 1
+                        sc_l = max(sc_l, sc_a)
+                    # 右侧作支点侧（Pivot）：仅在正面无键时点缀，避免常规段出现 L+R+Front 三面卡手
+                    is_pivot_grid = (t % (grid_div // 4) == 0)
+                    if r_avail and is_pivot_grid and f_load == 0 and (not cand_l) and (t - r_pivot_prev_t) >= (grid_div // 4):
+                        if sc_r >= eff_th_mix * 0.92 or (
+                            t % (grid_div // 2) == 0 and float(p_mix_joint[t]) >= eff_th_mix * 1.18
+                        ):
+                            cand_r = True
+                            sc_r = max(sc_r, float(p_mix_joint[t]) * 0.92)
+                            r_pivot_prev_t = t
+                else:
+                    cand_a, sc_a = _is_candidate(p_mix_joint, REGION_TO_ID["MIXER"], t, r_prev_t)
+                    if cand_a and r_avail:
+                        cand_r = True
+                        if sc_r < eff_th_mix:
+                            stats["dual_mixer_anchor_rescued"] += 1
+                        sc_r = max(sc_r, sc_a)
+                    # 左侧作支点侧（Pivot）：仅在正面无键时点缀，避免常规段出现 L+R+Front 三面卡手
+                    is_pivot_grid = (t % (grid_div // 4) == 0)
+                    if l_avail and is_pivot_grid and f_load == 0 and (not cand_r) and (t - l_pivot_prev_t) >= (grid_div // 4):
+                        if sc_l >= eff_th_mix * 0.92 or (
+                            t % (grid_div // 2) == 0 and float(p_mix_joint[t]) >= eff_th_mix * 1.18
+                        ):
+                            cand_l = True
+                            sc_l = max(sc_l, float(p_mix_joint[t]) * 0.92)
+                            l_pivot_prev_t = t
         else:
             cand_l, sc_l = _is_candidate(p_any_l, l_reg, t, l_prev_t)
             cand_r, sc_r = _is_candidate(p_any_r, r_reg, t, r_prev_t)
@@ -382,13 +531,13 @@ def decode_v07_sides(
         if not cand_l and not cand_r:
             continue
 
-        # 三面联合指力硬预算检查
+        # 三面联合指力硬预算检查（双 MIXER 高潮齐扫步由后续正面让位保障 2 手可玩，放行双侧齐扫）
         free_fingers = max_fingers - (f_load + l_held + r_held)
-        if free_fingers <= 0:
+        if not is_dual_sweep_step and free_fingers <= 0:
             stats["suppressed_finger_limit"] += int(cand_l) + int(cand_r)
             continue
         # V1.2.1 三面同刻齐发（F+L+R）限流：非大段落整拍头严禁三面乱糊多指，大幅提升目测可读性与可玩性
-        is_triface_attempt = (f_load >= 1) and cand_l and cand_r
+        is_triface_attempt = (f_load >= 1) and cand_l and cand_r and (not is_dual_sweep_step)
         allow_triface = False
         if is_triface_attempt:
             if (t % (grid_div * 2) == 0) and sc_l >= 0.62 and sc_r >= 0.62:
@@ -396,11 +545,16 @@ def decode_v07_sides(
             elif l_reg == REGION_TO_ID["PAD"] and r_reg == REGION_TO_ID["PAD"] and (t % grid_div == 0) and sc_l >= 0.58 and sc_r >= 0.58:
                 allow_triface = True
 
-        if cand_l and cand_r and (free_fingers == 1 or (is_triface_attempt and not allow_triface)):
+        if cand_l and cand_r and (not is_dual_sweep_step) and (free_fingers == 1 or (is_triface_attempt and not allow_triface)):
             # 仅剩 1 根空闲手指：按正面出键位置的人体工学偏向异侧空手；
             # V1.2 新增强拍 PAD 保护：在 1/4 正拍（底鼓/军鼓）上若一侧为 MIXER 另一侧为 PAD，
             # 避免低优先级 MIXER 连扫尾音把高价值 PAD 重击挤掉！
             adj_l, adj_r = sc_l, sc_r
+            if is_dual_mixer:
+                if anchor_side == "left":
+                    adj_l += 0.16
+                else:
+                    adj_r += 0.16
             if (t % (grid_div // 4) == 0):
                 if l_reg == REGION_TO_ID["PAD"] and r_reg == REGION_TO_ID["MIXER"] and sc_l >= eff_th_pad + 0.05:
                     adj_l += 0.16
@@ -425,11 +579,12 @@ def decode_v07_sides(
         ):
             if not active:
                 continue
-            # 双 PAD 均衡模式下，若本侧原始概率头偏冷，借用更活跃一侧的键型/长条/槽位/键宽分布保证乐感
-            if use_dual_pad_balance:
+            # 双 PAD / 双 MIXER 均衡模式下，若本侧原始概率头偏冷，借用更活跃一侧的槽位/键宽分布保证乐感
+            if use_dual_pad_balance or is_dual_mixer:
                 own_p = float(p_any_l[t] if side_key == "left" else p_any_r[t])
                 opp_p = float(p_any_r[t] if side_key == "left" else p_any_l[t])
-                if own_p < eff_th_pad and opp_p >= eff_th_pad:
+                ref_th = eff_th_pad if use_dual_pad_balance else eff_th_mix
+                if own_p < ref_th and opp_p >= ref_th:
                     tp_arr = r_tp if side_key == "left" else l_tp
                     hb_arr = r_hb if side_key == "left" else l_hb
                     sl_arr = r_sl if side_key == "left" else l_sl
@@ -674,6 +829,497 @@ def shape_mixer_anti_afk_trajectories(
             events[idx]["pos"] = round(float(final_y[k]) - 0.5 * w, 4)
 
     return events, stats
+
+
+def shape_dual_mixer_choreography(
+    left_events: List[Dict],
+    right_events: List[Dict],
+) -> Tuple[List[Dict], List[Dict], Dict[str, int]]:
+    """V1.2.2 双 MIXER（MIXER/MIXER）对称编排与大红键点睛塑形。
+
+    仅在左右板型均为 MIXER 时调用，对已通过防放置塑形的左右滑轨执行三项双滑板专属编排：
+    1. 双侧同向齐扫 / 镜像波浪交替（Parallel vs Mirror Dual-Sweep）：
+       检出所有连续同步双侧齐扫段落（len>=3, gap<=0.19 小节），偶段落做同向齐扫、奇段落做上下镜像对称波；
+    2. 齐扫落点宽红重音（Wide Landing Accent）：
+       在 >=4 颗连续双侧齐扫的收尾落点，将双侧末键同步加宽至 wid=3.5（整小节头 4.0）增强爆发观赏性；
+    3. 大跨度位移过渡宽键（Wide Jump Accent）：
+       在单侧稀疏支点拍遇到 >=2.1 单位纵轴大跳前，适度放置 wid=3.0 宽红锚点柔化位移手感（每侧上限 <=8%）。
+    """
+    stats = {
+        "parallel_sweeps": 0,
+        "mirror_sweeps": 0,
+        "wide_landings": 0,
+        "wide_jump_accents": 0,
+    }
+    if not left_events or not right_events:
+        return left_events, right_events, stats
+
+    def _safe_pos(center: float, wid: float) -> float:
+        half = 0.5 * wid
+        if wid >= 4.9:
+            return round(2.5 - half, 4)
+        c = float(np.clip(center, half + 0.04, 5.0 - half - 0.04))
+        return round(c - half, 4)
+
+    # 1. 配对同时刻 L+R 音符（容差 <=0.025 小节）
+    r_times = np.array([float(e["time"]) for e in right_events], dtype=np.float64)
+    sim_pairs: List[Tuple[int, int, float]] = []
+    used_r = set()
+    for li, le in enumerate(left_events):
+        lt = float(le["time"])
+        ri_cand = int(np.searchsorted(r_times, lt))
+        best_ri = None
+        best_d = 0.026
+        for cand in (ri_cand - 1, ri_cand):
+            if 0 <= cand < len(right_events) and cand not in used_r:
+                d = abs(float(r_times[cand]) - lt)
+                if d < best_d:
+                    best_d = d
+                    best_ri = cand
+        if best_ri is not None:
+            used_r.add(best_ri)
+            sim_pairs.append((li, best_ri, lt))
+
+    # 2. 按时间连续性聚类双侧齐扫段落（gap <= 0.19 小节）
+    spans: List[List[Tuple[int, int, float]]] = []
+    cur_span: List[Tuple[int, int, float]] = []
+    for item in sim_pairs:
+        if not cur_span:
+            cur_span = [item]
+        elif (item[2] - cur_span[-1][2]) <= 0.19:
+            cur_span.append(item)
+        else:
+            if len(cur_span) >= 3:
+                spans.append(cur_span)
+            cur_span = [item]
+    if len(cur_span) >= 3:
+        spans.append(cur_span)
+
+    in_dual_span_l = set()
+    in_dual_span_r = set()
+    for s_i, sp in enumerate(spans):
+        n = len(sp)
+        l_centers = np.array([float(left_events[li]["pos"]) + 0.5 * float(left_events[li].get("wid", 1.5)) for li, _, _ in sp], dtype=np.float64)
+        r_centers = np.array([float(right_events[ri]["pos"]) + 0.5 * float(right_events[ri].get("wid", 1.5)) for _, ri, _ in sp], dtype=np.float64)
+        l_span_rng = float(l_centers.max() - l_centers.min())
+        r_span_rng = float(r_centers.max() - r_centers.min())
+        base_curve = l_centers if l_span_rng >= r_span_rng else r_centers
+        if max(l_span_rng, r_span_rng) < 1.80:
+            u = np.linspace(0.0, 1.0, n)
+            going_up = (s_i % 2 == 0)
+            if n <= 6:
+                base_curve = (0.65 + 3.70 * u) if going_up else (4.35 - 3.70 * u)
+            else:
+                tri = np.where(u <= 0.5, u / 0.5, (1.0 - u) / 0.5)
+                base_curve = (0.65 + 3.70 * tri) if going_up else (4.35 - 3.70 * tri)
+        base_curve = np.clip(base_curve, 0.55, 4.45)
+
+        is_parallel = (s_i % 2 == 0)
+        if is_parallel:
+            stats["parallel_sweeps"] += 1
+            l_target = base_curve
+            r_target = base_curve
+        else:
+            stats["mirror_sweeps"] += 1
+            l_target = base_curve
+            r_target = np.clip(5.0 - base_curve, 0.55, 4.45)
+
+        for k, (li, ri, tb) in enumerate(sp):
+            in_dual_span_l.add(li)
+            in_dual_span_r.add(ri)
+            is_landing = (k == n - 1) and (n >= 4)
+            if is_landing:
+                is_whole_bar = abs(tb - round(tb)) <= 0.02
+                w_land = 4.0 if is_whole_bar else 3.5
+                left_events[li]["wid"] = w_land
+                right_events[ri]["wid"] = w_land
+                # 宽落点居中微偏当前滑轨终点，既大气又不突兀跳变
+                lc_land = 0.45 * float(l_target[k]) + 0.55 * 2.50
+                rc_land = 0.45 * float(r_target[k]) + 0.55 * 2.50
+                left_events[li]["pos"] = _safe_pos(lc_land, w_land)
+                right_events[ri]["pos"] = _safe_pos(rc_land, w_land)
+                stats["wide_landings"] += 1
+            else:
+                wl = min(1.5, float(left_events[li].get("wid", 1.5)))
+                wr = min(1.5, float(right_events[ri].get("wid", 1.5)))
+                left_events[li]["wid"] = round(wl, 2)
+                right_events[ri]["wid"] = round(wr, 2)
+                left_events[li]["pos"] = _safe_pos(float(l_target[k]), wl)
+                right_events[ri]["pos"] = _safe_pos(float(r_target[k]), wr)
+
+    # 3. 单侧大跳位移前的宽红缓冲锚点（复刻 Xenokega 大键处理位移）
+    for evs, span_set in ((left_events, in_dual_span_l), (right_events, in_dual_span_r)):
+        cap = max(2, int(len(evs) * 0.08))
+        added = 0
+        for i in range(len(evs) - 1):
+            if added >= cap:
+                break
+            if i in span_set:
+                continue
+            cur = evs[i]
+            nxt = evs[i + 1]
+            if float(cur.get("wid", 1.5)) >= 2.8:
+                continue
+            dt_next = float(nxt["time"]) - float(cur["time"])
+            dt_prev = (float(cur["time"]) - float(evs[i - 1]["time"])) if i > 0 else 9.9
+            if not (0.08 <= dt_next <= 0.30):
+                continue
+            # 仅在支点/段落起点或稀疏过渡拍加宽，绝不打断密集 1/16 连扫滑轨
+            if dt_prev < 0.12 and dt_next < 0.12:
+                continue
+            c_cur = float(cur["pos"]) + 0.5 * float(cur.get("wid", 1.5))
+            c_nxt = float(nxt["pos"]) + 0.5 * float(nxt.get("wid", 1.5))
+            if abs(c_nxt - c_cur) >= 2.10:
+                w_acc = 3.0
+                cur["wid"] = w_acc
+                cur["pos"] = _safe_pos(0.5 * (c_cur + 2.50), w_acc)
+                added += 1
+                stats["wide_jump_accents"] += 1
+
+    # 4. 统一安全边界收口：确保所有侧板宽键完整落在 [0.0, 5.0] 可视轨内，不裁切出界
+    for evs in (left_events, right_events):
+        for ev in evs:
+            w = float(ev.get("wid", 1.5))
+            c = float(ev["pos"]) + 0.5 * w
+            ev["pos"] = _safe_pos(c, w)
+
+    return left_events, right_events, stats
+
+
+def apply_dual_mixer_front_relief(
+    front_events: List[Dict],
+    left_events: List[Dict],
+    right_events: List[Dict],
+    front_type_probs: Optional[np.ndarray] = None,
+    grid_div: int = 48,
+    bpm: float = 160.0,
+) -> Tuple[List[Dict], Dict[str, int]]:
+    """V1.2.2 双 MIXER 三面双手协同与防卡手终审（就地修剪 left/right 冲突键并返回新 front_events）。
+
+    四重物理可玩性铁律：
+    1. 清除孤立 1~2 颗偶发双侧突袭（仅保留 >=3 拍的成段高潮双扫），防止单侧滑轨途中对侧突然蹦出卡手；
+    2. 双侧齐扫前后留足 ~135ms 物理换手缓冲窗（且绝不与正面 HOLD 撞车），窗口内干净释放正面非黄条键；
+    3. 正面双手锁死避让：当正面出现 2/3 押和弦或高速 2 手交互流（<115ms 且跨度 >=1.4）时，
+       - 若侧面为孤立/边缘单滑键，直接清除侧面冲突键保正面流畅；
+       - 若侧面正处于连续滑轨中而正面是双押，优先剔除与侧面同侧的那颗正面键，形成「单手滑板+异手单点」绝佳协同；
+    4. 单侧滑板领地保护（零跨屏拧麻花）：
+       - 左侧滑板活跃时，左手占左轨 → 正面键必须收敛在右手舒适区 center >= 1.75；
+       - 右侧滑板活跃时，右手占右轨 → 正面键必须收敛在左手舒适区 center <= 3.25。
+    """
+    stats = {
+        "dual_sweep_windows": 0,
+        "front_notes_relieved": 0,
+        "isolated_sim_pruned": 0,
+        "mixer_handlock_pruned": 0,
+        "front_territory_clamped": 0,
+    }
+    if not front_events or (not left_events and not right_events):
+        return front_events, stats
+
+    sec_per_bar = 240.0 / max(float(bpm), 30.0)
+    # 物理换手缓冲（约 135ms，至少 1/16 小节，最多 0.14 小节）
+    hand_pad = float(np.clip(0.135 / sec_per_bar, 0.0625, 0.14))
+    single_pad = float(np.clip(0.105 / sec_per_bar, 0.068, 0.095))
+
+    # --- 步骤 1：聚类所有同时刻 L+R 配对，剔除偶发 1~2 拍孤立双侧突袭，并避让正面 HOLD ---
+    front_holds = [
+        (float(e["time"]), float(e.get("end_time", e["time"])))
+        for e in front_events
+        if str(e["type"]).upper() == "HOLD"
+    ]
+
+    def _hits_front_hold(tb: float, pad: float) -> bool:
+        for hs, he in front_holds:
+            if (hs - pad) <= tb <= (he + pad):
+                return True
+        return False
+
+    def _find_sim_spans(l_evs: List[Dict], r_evs: List[Dict]) -> List[List[Tuple[int, int, float]]]:
+        if not l_evs or not r_evs:
+            return []
+        rt = np.array([float(e["time"]) for e in r_evs], dtype=np.float64)
+        pairs: List[Tuple[int, int, float]] = []
+        used_r = set()
+        for li, le in enumerate(l_evs):
+            lt = float(le["time"])
+            ri_c = int(np.searchsorted(rt, lt))
+            best_ri, best_d = None, 0.026
+            for c in (ri_c - 1, ri_c):
+                if 0 <= c < len(r_evs) and c not in used_r:
+                    d = abs(float(rt[c]) - lt)
+                    if d < best_d:
+                        best_d = d
+                        best_ri = c
+            if best_ri is not None:
+                used_r.add(best_ri)
+                pairs.append((li, best_ri, 0.5 * (lt + float(rt[best_ri]))))
+        spans: List[List[Tuple[int, int, float]]] = []
+        cur: List[Tuple[int, int, float]] = []
+        for p in pairs:
+            if not cur:
+                cur = [p]
+            elif (p[2] - cur[-1][2]) <= 0.19:
+                cur.append(p)
+            else:
+                spans.append(cur)
+                cur = [p]
+        if cur:
+            spans.append(cur)
+        return spans
+
+    raw_spans = _find_sim_spans(left_events, right_events)
+    drop_l = set()
+    drop_r = set()
+    valid_windows: List[Tuple[float, float]] = []
+
+    def _local_run_support(evs: List[Dict], idx: int) -> int:
+        tb = float(evs[idx]["time"])
+        return sum(1 for e in evs if 0.01 < abs(float(e["time"]) - tb) <= 0.25)
+
+    for sp in raw_spans:
+        # 剔除与正面 HOLD 距离 < hand_pad 的齐扫边缘点
+        clean_sp = []
+        for li, ri, tb in sp:
+            if _hits_front_hold(tb, hand_pad):
+                # 退回单侧：保留局部连贯性更低被删掉的一侧，让 HOLD 自由呼吸
+                if _local_run_support(left_events, li) >= _local_run_support(right_events, ri):
+                    drop_r.add(ri)
+                else:
+                    drop_l.add(li)
+                stats["isolated_sim_pruned"] += 1
+            else:
+                clean_sp.append((li, ri, tb))
+
+        if len(clean_sp) < 3:
+            # 1~2 拍孤立同时 L+R（如 Bar 79.9375 突袭）：只保留更有滑轨连贯性的一侧
+            for li, ri, _ in clean_sp:
+                sup_l = _local_run_support(left_events, li)
+                sup_r = _local_run_support(right_events, ri)
+                if sup_l >= sup_r:
+                    drop_r.add(ri)
+                else:
+                    drop_l.add(li)
+                stats["isolated_sim_pruned"] += 1
+        else:
+            valid_windows.append((clean_sp[0][2] - hand_pad, clean_sp[-1][2] + hand_pad))
+
+    if drop_l:
+        left_events[:] = [e for i, e in enumerate(left_events) if i not in drop_l]
+    if drop_r:
+        right_events[:] = [e for i, e in enumerate(right_events) if i not in drop_r]
+    stats["dual_sweep_windows"] = len(valid_windows)
+
+    # --- 步骤 2：双侧齐扫窗 + 135ms 换手缓冲内，干净释放所有冲突正面非 HOLD 键 ---
+    kept_front: List[Dict] = []
+    valid_windows.sort()
+    for ev in front_events:
+        if str(ev["type"]).upper() == "HOLD":
+            kept_front.append(dict(ev))
+            continue
+        tb = float(ev["time"])
+        if any(ws <= tb <= we for ws, we in valid_windows):
+            stats["front_notes_relieved"] += 1
+            continue
+        kept_front.append(dict(ev))
+
+    # --- 步骤 3：正面双手锁死（多押/高速双手交互）与单侧 MIXER 协同消解 ---
+    def _build_times(evs: List[Dict]) -> np.ndarray:
+        return np.array([float(e["time"]) for e in evs], dtype=np.float64) if evs else np.zeros((0,), dtype=np.float64)
+
+    def _side_run_len_near(evs: List[Dict], t_arr: np.ndarray, tb: float, tol: float) -> Tuple[int, List[int]]:
+        if len(t_arr) == 0:
+            return 0, []
+        near_idxs = [i for i in range(len(t_arr)) if abs(float(t_arr[i]) - tb) <= tol]
+        if not near_idxs:
+            return 0, []
+        # 检查所在连续滑轨长度
+        i0 = near_idxs[0]
+        lo, hi = i0, i0
+        while lo > 0 and (float(t_arr[lo]) - float(t_arr[lo - 1])) <= 0.19:
+            lo -= 1
+        while hi + 1 < len(t_arr) and (float(t_arr[hi + 1]) - float(t_arr[hi])) <= 0.19:
+            hi += 1
+        return (hi - lo + 1), near_idxs
+
+    # 3A. 找出正面多押（含 Hold+Tap 同时占 2+ 手）与高速双手交替流
+    f_by_t: Dict[float, List[int]] = {}
+    for idx, ev in enumerate(kept_front):
+        f_by_t.setdefault(round(float(ev["time"]), 4), []).append(idx)
+
+    drop_front_idx = set()
+    drop_l2 = set()
+    drop_r2 = set()
+    l_t = _build_times(left_events)
+    r_t = _build_times(right_events)
+
+    for tb, idxs in sorted(f_by_t.items()):
+        # 计算本时刻正面活跃 HOLD 数（不含本拍刚起头的）
+        active_holds_here = sum(
+            1 for ev in kept_front
+            if str(ev["type"]).upper() == "HOLD" and float(ev["time"]) < tb - 0.015 and float(ev.get("end_time", ev["time"])) > tb + 0.015
+        )
+        total_f_hands = len(idxs) + active_holds_here
+        if total_f_hands < 2:
+            continue
+
+        l_rlen, l_near = _side_run_len_near(left_events, l_t, tb, single_pad)
+        r_rlen, r_near = _side_run_len_near(right_events, r_t, tb, single_pad)
+        if not l_near and not r_near:
+            continue
+
+        # 正面三押或含活跃 HOLD 的多押：绝不叠加侧面滑板，清除侧面冲突键
+        if total_f_hands >= 3 or active_holds_here >= 1 or (l_near and r_near):
+            drop_l2.update(l_near)
+            drop_r2.update(r_near)
+            stats["mixer_handlock_pruned"] += len(l_near) + len(r_near)
+            continue
+
+        # 正面普通双押 + 单侧 MIXER：
+        # 若侧面只是孤立/短滑（<4 颗），清侧面保正面双押；若侧面是长滑轨（>=4 颗），把正面同侧那颗蓝键让给滑板！
+        non_hold_idxs = [i for i in idxs if str(kept_front[i]["type"]).upper() != "HOLD"]
+        if l_near:
+            if l_rlen >= 4 and len(non_hold_idxs) >= 1:
+                leftmost = min(non_hold_idxs, key=lambda i: float(kept_front[i]["pos"]) + 0.5 * float(kept_front[i].get("wid", 1.0)))
+                drop_front_idx.add(leftmost)
+                stats["front_notes_relieved"] += 1
+            else:
+                drop_l2.update(l_near)
+                stats["mixer_handlock_pruned"] += len(l_near)
+        elif r_near:
+            if r_rlen >= 4 and len(non_hold_idxs) >= 1:
+                rightmost = max(non_hold_idxs, key=lambda i: float(kept_front[i]["pos"]) + 0.5 * float(kept_front[i].get("wid", 1.0)))
+                drop_front_idx.add(rightmost)
+                stats["front_notes_relieved"] += 1
+            else:
+                drop_r2.update(r_near)
+                stats["mixer_handlock_pruned"] += len(r_near)
+
+    if drop_front_idx:
+        kept_front = [e for i, e in enumerate(kept_front) if i not in drop_front_idx]
+    if drop_l2:
+        left_events[:] = [e for i, e in enumerate(left_events) if i not in drop_l2]
+    if drop_r2:
+        right_events[:] = [e for i, e in enumerate(right_events) if i not in drop_r2]
+
+    # 3B. 高速 2 手正面交互流（dt < 115ms 且 |dc| >= 1.4）期间若撞上孤立/短滑板，清理侧面防三手卡死
+    l_t = _build_times(left_events)
+    r_t = _build_times(right_events)
+    drop_l3 = set()
+    drop_r3 = set()
+    kept_front.sort(key=lambda e: (float(e["time"]), float(e["pos"])))
+    for i in range(1, len(kept_front)):
+        a, b = kept_front[i - 1], kept_front[i]
+        if str(a["type"]).upper() != "NORMAL" or str(b["type"]).upper() != "NORMAL":
+            continue
+        dt_ms = (float(b["time"]) - float(a["time"])) * sec_per_bar * 1000.0
+        ca = float(a["pos"]) + 0.5 * float(a.get("wid", 1.0))
+        cb = float(b["pos"]) + 0.5 * float(b.get("wid", 1.0))
+        if 10.0 < dt_ms < 115.0 and abs(cb - ca) >= 1.40:
+            tb = float(b["time"])
+            _, ln = _side_run_len_near(left_events, l_t, tb, single_pad)
+            _, rn = _side_run_len_near(right_events, r_t, tb, single_pad)
+            drop_l3.update(ln)
+            drop_r3.update(rn)
+    if drop_l3:
+        left_events[:] = [e for i, e in enumerate(left_events) if i not in drop_l3]
+        stats["mixer_handlock_pruned"] += len(drop_l3)
+    if drop_r3:
+        right_events[:] = [e for i, e in enumerate(right_events) if i not in drop_r3]
+        stats["mixer_handlock_pruned"] += len(drop_r3)
+
+    # --- 步骤 4：单侧 MIXER 领地保护（左手滑左板时正面不闯入最左沿；右手滑右板时正面不闯入最右沿）---
+    l_t = _build_times(left_events)
+    r_t = _build_times(right_events)
+
+    def _side_active(t_arr: np.ndarray, tb: float, tol: float) -> bool:
+        if len(t_arr) == 0:
+            return False
+        idx = int(np.searchsorted(t_arr, tb))
+        for c in (idx - 1, idx):
+            if 0 <= c < len(t_arr) and abs(float(t_arr[c]) - tb) <= tol:
+                return True
+        return False
+
+    def _overlaps_other_front(idx_self: int, cand_pos: float, wid: float, tb: float) -> bool:
+        for j, o in enumerate(kept_front):
+            if j == idx_self:
+                continue
+            ot = float(o["time"])
+            oe = float(o.get("end_time", ot))
+            ow = float(o.get("wid", 1.0))
+            op = float(o["pos"])
+            is_hold = str(o["type"]).upper() == "HOLD"
+            time_hit = (abs(ot - tb) <= 0.015) or (is_hold and (ot - 0.015) <= tb <= (oe + 0.045))
+            if time_hit and max(cand_pos, op - 0.08) < min(cand_pos + wid, op + ow + 0.08):
+                return True
+        return False
+
+    # 对连续进入单侧禁区的正面 CHAIN 段做整体线性压缩（保留斜率不压扁堆叠）
+    n_f = len(kept_front)
+    visited = set()
+    for i in range(n_f):
+        if i in visited:
+            continue
+        ev = kept_front[i]
+        tb = float(ev["time"])
+        has_l = _side_active(l_t, tb, single_pad)
+        has_r = _side_active(r_t, tb, single_pad)
+        if has_l == has_r:
+            continue
+        # 检测连续正面 CHAIN 段（同属一侧滑板活跃期）
+        if str(ev["type"]).upper() == "CHAIN":
+            run = [i]
+            j = i + 1
+            while j < n_f and str(kept_front[j]["type"]).upper() == "CHAIN":
+                if (float(kept_front[j]["time"]) - float(kept_front[run[-1]]["time"])) > 0.085:
+                    break
+                tj = float(kept_front[j]["time"])
+                if _side_active(l_t, tj, single_pad) != has_l or _side_active(r_t, tj, single_pad) != has_r:
+                    break
+                run.append(j)
+                j += 1
+            if len(run) >= 2:
+                cs = [float(kept_front[k]["pos"]) + 0.5 * float(kept_front[k].get("wid", 1.0)) for k in run]
+                if has_l and min(cs) < 1.75:
+                    lo_c, hi_c = min(cs), max(cs)
+                    for k, c_old in zip(run, cs):
+                        visited.add(k)
+                        w = float(kept_front[k].get("wid", 1.0))
+                        c_new = 1.90 + (c_old - lo_c) / max(hi_c - lo_c, 0.5) * min(2.45, max(1.0, hi_c - lo_c))
+                        c_new = float(np.clip(c_new, 1.85, 5.0 - 0.5 * w))
+                        cand_p = round(c_new - 0.5 * w, 4)
+                        if not _overlaps_other_front(k, cand_p, w, float(kept_front[k]["time"])):
+                            kept_front[k]["pos"] = cand_p
+                            stats["front_territory_clamped"] += 1
+                    continue
+                if has_r and max(cs) > 3.25:
+                    lo_c, hi_c = min(cs), max(cs)
+                    for k, c_old in zip(run, cs):
+                        visited.add(k)
+                        w = float(kept_front[k].get("wid", 1.0))
+                        c_new = 0.65 + (c_old - lo_c) / max(hi_c - lo_c, 0.5) * min(2.45, max(1.0, hi_c - lo_c))
+                        c_new = float(np.clip(c_new, 0.5 * w, 3.15))
+                        cand_p = round(c_new - 0.5 * w, 4)
+                        if not _overlaps_other_front(k, cand_p, w, float(kept_front[k]["time"])):
+                            kept_front[k]["pos"] = cand_p
+                            stats["front_territory_clamped"] += 1
+                    continue
+
+        # 单个普通键/长条安全右移或左移
+        w = float(ev.get("wid", 1.0))
+        c = float(ev["pos"]) + 0.5 * w
+        cand_c = None
+        if has_l and c < 1.75:
+            cand_c = float(np.clip(1.85 + 0.55 * c, 1.85, 5.0 - 0.5 * w))
+        elif has_r and c > 3.25:
+            cand_c = float(np.clip(3.15 - 0.55 * (5.0 - c), 0.5 * w, 3.15))
+        if cand_c is not None:
+            cand_p = round(cand_c - 0.5 * w, 4)
+            if not _overlaps_other_front(i, cand_p, w, tb):
+                ev["pos"] = cand_p
+                stats["front_territory_clamped"] += 1
+
+    return kept_front, stats
 
 
 def apply_front_side_handshake(

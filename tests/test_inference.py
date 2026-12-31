@@ -72,6 +72,36 @@ class InferenceTests(unittest.TestCase):
         self.assertEqual((low.finger_limit, low.chord_limit), (2, 2))
         self.assertEqual(GenerationConfig(difficulty=14, max_fingers=2, max_chord=3).finger_limit, 3)
 
+    def test_dual_mixer_choreography_and_relief(self):
+        from src.side_decode import apply_dual_mixer_front_relief, shape_dual_mixer_choreography
+
+        # 1. 干净 4 连双侧齐扫：编排同向齐扫 + 宽红落点，并清空窗口内及 135ms 缓冲内的正面冲突键
+        left = [{"type": "CHAIN", "time": 1.0 + i * 0.0625, "end_time": 1.0 + i * 0.0625, "pos": 1.75, "wid": 1.5} for i in range(4)]
+        right = [{"type": "CHAIN", "time": 1.0 + i * 0.0625, "end_time": 1.0 + i * 0.0625, "pos": 1.75, "wid": 1.5} for i in range(4)]
+        left, right, st_c = shape_dual_mixer_choreography(left, right)
+        self.assertEqual(st_c["parallel_sweeps"], 1)
+        self.assertEqual(st_c["wide_landings"], 1)
+        self.assertGreaterEqual(left[-1]["wid"], 3.5)
+        self.assertGreaterEqual(right[-1]["wid"], 3.5)
+
+        front = [
+            {"type": "NORMAL", "time": 1.0625, "end_time": 1.0625, "pos": 2.0, "wid": 1.0},
+            {"type": "NORMAL", "time": 1.22, "end_time": 1.22, "pos": 2.0, "wid": 1.0},
+            {"type": "NORMAL", "time": 2.0, "end_time": 2.0, "pos": 2.0, "wid": 1.0},
+        ]
+        front_out, st_r = apply_dual_mixer_front_relief(front, left, right, bpm=160.0)
+        self.assertEqual(st_r["front_notes_relieved"], 2)
+        self.assertEqual([e["time"] for e in front_out], [2.0])
+
+        # 2. 正面长条撞上双侧齐扫：自动将双侧齐扫退回单侧，100% 保护正面 HOLD 防三手卡死
+        l2 = [{"type": "CHAIN", "time": 3.0 + i * 0.0625, "end_time": 3.0 + i * 0.0625, "pos": 1.75, "wid": 1.5} for i in range(4)]
+        r2 = [{"type": "CHAIN", "time": 3.0 + i * 0.0625, "end_time": 3.0 + i * 0.0625, "pos": 1.75, "wid": 1.5} for i in range(4)]
+        f2 = [{"type": "HOLD", "time": 3.0625, "end_time": 3.5, "pos": 2.5, "wid": 1.0}]
+        f2_out, st_r2 = apply_dual_mixer_front_relief(f2, l2, r2, bpm=160.0)
+        self.assertEqual(len(f2_out), 1)
+        self.assertEqual(st_r2["dual_sweep_windows"], 0)
+        self.assertGreater(st_r2["isolated_sim_pruned"], 0)
+
     def test_cache_hit_does_not_recompute(self):
         with tempfile.TemporaryDirectory() as folder:
             cache = AudioCache(Path(folder), Path(folder) / "features.npz")
