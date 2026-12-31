@@ -8,6 +8,9 @@
 
 **谱面实机预览**：[恶果-consequences- GIGA（Bilibili）](https://www.bilibili.com/video/BV1bb2FzjE5x/)
 
+> [!TIP]
+> **推荐配套制谱器（内置命令直调 AI 写谱）**：推荐搭配 [Jerry-1031/DyNode](https://github.com/Jerry-1031/DyNode) 分支使用（基于原版 [NordLandeW/DyNode](https://github.com/NordLandeW/DyNode) 扩展）。该分支已正式支持在制谱器内按 `.` / `/` 呼出命令栏，直接通过 `.dynaria <起始小节> <结束小节> <定数>` 等内部命令调用 Dynaria 选段生成三面谱面（支持 `Ctrl+Z` 一键撤回、跨边界长条保护与 MCP 接入 Agent），详见 [DyNode + Dynaria 环境设置](https://github.com/Jerry-1031/DyNode/blob/main/docs/dynaria.md) 与 [Releases 下载页](https://github.com/Jerry-1031/DyNode/releases)。
+
 ## 系统架构
 
 ```mermaid
@@ -242,7 +245,7 @@ python scripts/train_v11_layout.py
 
 ## 后续路线图与生态接入
 
-- **DyNode 编辑器集成与工具化**：后续将 Dynaria 接入 DyNode 制谱编辑器的工具化与工作流集成工作将由 [Jerry1031](https://github.com/Jerry-1031) 负责推进，预计在原 [Dynode](https://github.com/NordLandeW/DyNode) 的分支 [Jerry-1031/DyNode](https://github.com/Jerry-1031/DyNode) 上继续开发（`v1.2.0` 已内置 `--dynode-compat` / `--offset-ms` / `--output-json` 原生适配接口，详见 [docs/DYNODE_INTEGRATION.md](docs/DYNODE_INTEGRATION.md)）。
+- **DyNode 编辑器集成与工具化（已上线）**：由 [Jerry1031](https://github.com/Jerry-1031) 基于原 [DyNode](https://github.com/NordLandeW/DyNode) 维护的分支 [Jerry-1031/DyNode](https://github.com/Jerry-1031/DyNode)（`v0.2.9+`）已正式支持在制谱器内通过 `.dynaria` 命令直接调用 Dynaria 选段写谱，并支持 `.mcp start` 接入 AI Agent；Dynaria 侧同时保留 `--dynode-compat` / `--offset-ms` / `--output-json` 原生适配接口，详见 [docs/DYNODE_INTEGRATION.md](docs/DYNODE_INTEGRATION.md)。
 - **架构演进**：探索非均匀变速网格、低中难度蒸馏、端到端连续滑轨轨迹头及面向更多音游社区的通用适配层。
 
 ## 人工反馈与精修投稿（Human Feedback）
