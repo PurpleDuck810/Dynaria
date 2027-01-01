@@ -639,9 +639,10 @@ def refine_v05_skeleton(
 
         sustain_ranges: List[Tuple[float, float]] = []
         last_hold_end_bar = -1.0
-        for b in sorted(kept_map.keys()):
-            # 仅在 1/2 强拍或高置信 1/4 拍检测长音，且不与上一根长音重叠堆叠
-            if not _is_on_div(b, 4) or b < last_hold_end_bar - 1e-4:
+        all_bars_sorted = sorted(kept_map.keys())
+        for b in all_bars_sorted:
+            # V1.2.3 克制机械连环长押：仅在 1/2 强拍或高置信 1/4 拍检测长音，且相邻提拔长音至少间隔 0.50 小节
+            if not _is_on_div(b, 4) or b < last_hold_end_bar + 0.50 - 1e-4:
                 continue
             evs = kept_map[b]
             if any(e["type_id"] == 2 for e in evs) or all(e["type_id"] == 1 for e in evs):
@@ -650,10 +651,16 @@ def refine_v05_skeleton(
             if st + 12 >= len(o_rms):
                 continue
             p_hld = float(type_probs[st, 3])
-            # 必须模型自身有明显 Hold 峰值（比相邻 1/8 拍显著高）
+            # 常规乐器提高提拔门槛至 0.28（防止背景 Pad/混响误提过载长条）；
+            # 若为人声主导清唱长音（ALiCE 技法：用短 Hold 标注 Vocal 延音），适度放宽至 0.18
+            v_dom_here = (
+                float(v_rms[st + 1 : st + 7].mean()) >= 0.48
+                and float(v_rms[st + 1 : st + 7].mean()) >= float(o_rms[st + 1 : st + 7].mean()) * 1.15
+            )
+            min_p_hld = 0.18 if v_dom_here else 0.28
             lo_p = max(0, st - 6)
             hi_p = min(t_len, st + 7)
-            if p_hld < 0.165 or p_hld < float(type_probs[lo_p:hi_p, 3].max()) - 1e-5:
+            if p_hld < min_p_hld or p_hld < float(type_probs[lo_p:hi_p, 3].max()) - 1e-5:
                 continue
 
             # 用 st+1..st+6（侧链松开后的 1/8 小节）做高纯度音高稳态校验（>=0.955），
@@ -689,7 +696,9 @@ def refine_v05_skeleton(
                 end_bar = round((st + q_steps) / float(grid_div), 6)
                 if end_bar_filter is not None:
                     end_bar = min(end_bar, end_bar_filter)
-                if end_bar >= b + 0.12:
+                # V1.2.3 拒绝在高密键盘段硬插长条迫使单手陪打：若期间存在 >=3 颗高速音符则放弃提拔
+                interior_cnt = sum(1 for mb in all_bars_sorted if b + 0.02 < mb < end_bar - 0.02)
+                if end_bar >= b + 0.18 and interior_cnt <= 2:
                     for e in evs:
                         if e["type_id"] == 0:
                             e["type_id"] = 2
@@ -1080,18 +1089,420 @@ def diversify_phrase_chords(
     return out, stats
 
 
+def apply_human_charting_polish(
+    front_events: List[Dict],
+    left_events: List[Dict],
+    right_events: List[Dict],
+    stem_feats_raw: Optional[np.ndarray] = None,
+    grid_div: int = 48,
+    left_region: str = "PAD",
+    right_region: str = "PAD",
+) -> Tuple[List[Dict], Dict[str, int]]:
+    """V1.2.3 人工谱师手感精修（融合《a truth seeker》《AI[UE]OON》《偏愛》《422》《Alb》经典技巧，零重训）：
+
+    1. 重复乐句镜像呼应（Mirror Phrase Echo — 源自 AI[UE]OON / #1f1e33 / Alb）：
+       扫描相邻 2 小节乐句 [b, b+2) 与 [b+2, b+4)；当声学 Chroma 相似度 >=0.84 且正面节奏型高度重合
+       （Jaccard >=0.72）时，将后 2 小节做左右镜像（center -> 5.0 - center），显著提升美观度与对称呼应感
+       （严格校验零碰撞与不侵犯单侧滑板领地，不安全则原样保留）；
+    2. 大小键重音层次与正侧双押视觉暗示（Dynamic Front Accent Widths — 源自 a truth seeker / 偏愛 / 422）：
+       - 正面单蓝键与侧面 PAD/MIXER 同刻重拍组合时，适度加宽至 wid=1.35 强化「正侧双押」读谱识别；
+       - 整小节/半小节高能重音单蓝键加宽至 wid=1.35 / 1.25 形成清晰大小键层次；
+       - 严格保证零同拍/黄条碰撞，高速 1/16 流保持 wid=1.0，全谱宽键占比温和收敛在 ~8~13%。
+    """
+    stats = {
+        "mirrored_phrases": 0,
+        "mirrored_notes": 0,
+        "accent_wide_side": 0,
+        "accent_wide_downbeat": 0,
+    }
+    if not front_events:
+        return front_events, stats
+
+    evs = [dict(e) for e in front_events]
+    evs.sort(key=lambda e: (round(float(e["time"]), 5), float(e["pos"])))
+
+    l_times = np.array([float(e["time"]) for e in left_events], dtype=np.float64) if left_events else np.zeros((0,), dtype=np.float64)
+    r_times = np.array([float(e["time"]) for e in right_events], dtype=np.float64) if right_events else np.zeros((0,), dtype=np.float64)
+
+    def _side_near(arr: np.ndarray, tb: float, tol: float = 0.03) -> bool:
+        if len(arr) == 0:
+            return False
+        idx = int(np.searchsorted(arr, tb))
+        for c in (idx - 1, idx):
+            if 0 <= c < len(arr) and abs(float(arr[c]) - tb) <= tol:
+                return True
+        return False
+
+    # ------------------------------------------------------------------
+    # 1. 重复乐句镜像呼应（2 小节 [b, b+2) -> [b+2, b+4)）
+    # ------------------------------------------------------------------
+    if stem_feats_raw is not None and len(stem_feats_raw) >= grid_div * 4:
+        t_len = stem_feats_raw.shape[0]
+        # 结合 Other + Vocals Chroma 计算 2 小节声学旋律相似度
+        ch = 0.65 * stem_feats_raw[:, 3, 66:78].astype(np.float32) + 0.35 * stem_feats_raw[:, 2, 66:78].astype(np.float32)
+        max_bar = int(math.ceil(max(float(e["time"]) for e in evs)))
+        b = 0
+        while b + 4 <= max_bar:
+            st1, ed1 = b * grid_div, min(t_len, (b + 2) * grid_div)
+            st2, ed2 = (b + 2) * grid_div, min(t_len, (b + 4) * grid_div)
+            if (ed1 - st1) < grid_div * 2 or (ed2 - st2) < grid_div * 2:
+                b += 2
+                continue
+            v1 = ch[st1:ed1].reshape(-1)
+            v2 = ch[st2:ed2].reshape(-1)
+            sim = float(np.dot(v1, v2) / (np.linalg.norm(v1) * np.linalg.norm(v2) + 1e-6))
+            if sim < 0.84:
+                b += 2
+                continue
+
+            p1_idxs = [i for i, e in enumerate(evs) if b - 1e-4 <= float(e["time"]) < b + 2.0 - 1e-4]
+            p2_idxs = [i for i, e in enumerate(evs) if b + 2.0 - 1e-4 <= float(e["time"]) < b + 4.0 - 1e-4]
+            if not (6 <= len(p1_idxs) <= 32 and 6 <= len(p2_idxs) <= 32):
+                b += 2
+                continue
+
+            # 按相对小节偏移聚合节奏型，校验 Jaccard >= 0.72
+            def _rel_map(idxs: List[int], base_b: float) -> Dict[float, List[int]]:
+                mp: Dict[float, List[int]] = {}
+                for idx in idxs:
+                    rel = round((float(evs[idx]["time"]) - base_b) * 48.0) / 48.0
+                    mp.setdefault(rel, []).append(idx)
+                return mp
+
+            m1 = _rel_map(p1_idxs, float(b))
+            m2 = _rel_map(p2_idxs, float(b + 2))
+            k1, k2 = set(m1.keys()), set(m2.keys())
+            inter = k1 & k2
+            union = k1 | k2
+            if not union or (len(inter) / len(union)) < 0.72:
+                b += 2
+                continue
+
+            # 预演镜像方案并校验：绝不破坏单侧 MIXER 领地（双 MIXER 下左滑板活跃期正面不闯左沿）
+            proposals: List[Tuple[int, float]] = []
+            safe = True
+            for rel in sorted(inter):
+                g1, g2 = m1[rel], m2[rel]
+                if len(g1) != len(g2):
+                    continue
+                # 镜像时按原左→右顺序映射到新右→左顺序
+                g1_sorted = sorted(g1, key=lambda idx: float(evs[idx]["pos"]))
+                g2_sorted = sorted(g2, key=lambda idx: float(evs[idx]["pos"]), reverse=True)
+                for i1, i2 in zip(g1_sorted, g2_sorted):
+                    if str(evs[i1]["type"]).upper() != str(evs[i2]["type"]).upper():
+                        continue
+                    w1 = float(evs[i1].get("wid", 1.0))
+                    w2 = float(evs[i2].get("wid", 1.0))
+                    c1 = float(evs[i1]["pos"]) + 0.5 * w1
+                    c_mir = float(np.clip(5.0 - c1, 0.5 * w2, 5.0 - 0.5 * w2))
+                    t2 = float(evs[i2]["time"])
+                    # 若当前处于单侧 MIXER 活跃期，避免把正面镜像进该侧禁区
+                    hl = (left_region == "MIXER") and _side_near(l_times, t2, 0.075)
+                    hr = (right_region == "MIXER") and _side_near(r_times, t2, 0.075)
+                    if (hl and not hr and c_mir < 1.65) or (hr and not hl and c_mir > 3.35):
+                        safe = False
+                        break
+                    proposals.append((i2, round(c_mir - 0.5 * w2, 4)))
+                if not safe:
+                    break
+
+            if safe and len(proposals) >= 5:
+                for i2, new_p in proposals:
+                    evs[i2]["pos"] = new_p
+                stats["mirrored_phrases"] += 1
+                stats["mirrored_notes"] += len(proposals)
+                b += 4  # 跳至下一组 4 小节，防止连续镜像把第 3 段又翻回原位
+                continue
+            b += 2
+
+    # ------------------------------------------------------------------
+    # 2. 大小键重音层次与正侧双押视觉暗示（目标全谱宽蓝键 ~8~13%）
+    # ------------------------------------------------------------------
+    tap_idxs = [i for i, e in enumerate(evs) if str(e["type"]).upper() == "NORMAL"]
+    if not tap_idxs:
+        return evs, stats
+
+    # 估算全曲能量分位，识别真正的重音整拍/半拍
+    rms_all = None
+    rms_p70 = 0.0
+    if stem_feats_raw is not None and len(stem_feats_raw) > 0:
+        rms_all = stem_feats_raw[:, :, 65].mean(axis=1).astype(np.float32)
+        rms_p70 = float(np.percentile(rms_all, 70))
+
+    # 建同拍索引防加宽后撞兄弟键或撞活跃黄条
+    by_t: Dict[float, List[int]] = {}
+    for idx, e in enumerate(evs):
+        by_t.setdefault(round(float(e["time"]), 4), []).append(idx)
+
+    def _can_widen(idx_self: int, new_w: float) -> Optional[float]:
+        ev = evs[idx_self]
+        tb = float(ev["time"])
+        old_w = float(ev.get("wid", 1.0))
+        c = float(ev["pos"]) + 0.5 * old_w
+        cand_p = round(float(np.clip(c - 0.5 * new_w, 0.0, 5.0 - new_w)), 4)
+        for j, o in enumerate(evs):
+            if j == idx_self:
+                continue
+            ot = float(o["time"])
+            oe = float(o.get("end_time", ot))
+            is_h = str(o["type"]).upper() == "HOLD"
+            if abs(ot - tb) <= 0.015 or (is_h and (ot - 0.015) <= tb <= (oe + 0.045)):
+                op = float(o["pos"])
+                ow = float(o.get("wid", 1.0))
+                if max(cand_p, op - 0.06) < min(cand_p + new_w, op + ow + 0.06):
+                    return None
+        return cand_p
+
+    # 统计每个蓝键是否处于高速 1/16 连打流中（高速流保持 wid=1.0 清爽读谱）
+    tap_times = np.array([float(evs[i]["time"]) for i in tap_idxs], dtype=np.float64)
+    in_fast_stream = set()
+    for ti, idx in enumerate(tap_idxs):
+        dt_prev = (tap_times[ti] - tap_times[ti - 1]) if ti > 0 else 9.9
+        dt_next = (tap_times[ti + 1] - tap_times[ti]) if ti + 1 < len(tap_idxs) else 9.9
+        if dt_prev <= 0.075 and dt_next <= 0.075:
+            in_fast_stream.add(idx)
+
+    max_wide = max(4, int(round(len(tap_idxs) * 0.13)))
+    widened = 0
+    for idx in tap_idxs:
+        if widened >= max_wide:
+            break
+        if idx in in_fast_stream:
+            continue
+        ev = evs[idx]
+        if float(ev.get("wid", 1.0)) > 1.10:
+            continue
+        tb = float(ev["time"])
+        same_t = by_t.get(round(tb, 4), [idx])
+        if len(same_t) > 1:
+            continue  # 多押保持标准宽度，专注单蓝键重音与正侧双押暗示
+
+        on_bar = abs(tb - round(tb)) < 0.025
+        on_half = abs(tb * 2.0 - round(tb * 2.0)) < 0.025
+        on_q = abs(tb * 4.0 - round(tb * 4.0)) < 0.025
+        has_side_pad = ((left_region == "PAD") and _side_near(l_times, tb, 0.028)) or (
+            (right_region == "PAD") and _side_near(r_times, tb, 0.028)
+        )
+        has_side_any = _side_near(l_times, tb, 0.028) or _side_near(r_times, tb, 0.028)
+
+        target_w = None
+        kind = None
+        if has_side_pad and on_q:
+            # 正面单键 + 侧面 PAD 同刻：用 1.35 宽蓝键做「正侧双押」视觉暗示
+            target_w = 1.35
+            kind = "side"
+        elif on_bar and (has_side_any or (rms_all is not None and float(rms_all[int(np.clip(round(tb * grid_div), 0, len(rms_all) - 1))]) >= rms_p70)):
+            # 整小节头强重音：1.40 宽键建立清晰乐句边界
+            target_w = 1.40
+            kind = "downbeat"
+        elif on_half and rms_all is not None and float(rms_all[int(np.clip(round(tb * grid_div), 0, len(rms_all) - 1))]) >= rms_p70 * 1.08:
+            # 高能半小节重拍：1.25 轻重音层次
+            target_w = 1.25
+            kind = "downbeat"
+
+        if target_w is not None:
+            cand_p = _can_widen(idx, target_w)
+            if cand_p is not None:
+                ev["wid"] = target_w
+                ev["pos"] = cand_p
+                widened += 1
+                if kind == "side":
+                    stats["accent_wide_side"] += 1
+                else:
+                    stats["accent_wide_downbeat"] += 1
+
+    return evs, stats
+
+
+def polish_front_holds(
+    face_events: List[Dict],
+    bpm: float = 160.0,
+) -> Tuple[List[Dict], Dict[str, int]]:
+    """V1.2.3 正面 HOLD 人类化精修（对齐 199 张人工高口碑谱习惯，零重训）：
+
+    1. 对称双黄条镜像排版与视觉加宽：同起同落的双黄条自动校准为严格左右镜像对称（如 0.75/4.25 或 1.15/3.85），
+       并适度加宽至 wid=1.2~1.3 增强爆发感，彻底告别 0.50+2.70 歪斜双黄条；
+    2. 破除过载单手陪打与长押同位纵连：
+       - 若一根单手黄条期间另一只手被迫打 >=4 颗高速 1/16 蓝键流（高速曲极度别扭），自动提前收尾或转蓝释放双手；
+       - 若长条期间异手出现连续同位复读蓝键（如连续 3~4 颗全砸在 c=1.9），在空闲半屏内平滑错开落点消除单手硬纵连；
+    3. 长押连环接力节制：连续 >=3 根紧邻单手陪打长押接力时，将中段偏短的一根优雅转回蓝键制造呼吸感；
+    4. 长条外侧舒适锚定：带陪打的长黄条若挤在屏幕正中挤压另一只手，向所属外侧安全微调留足陪打空间。
+    """
+    stats = {
+        "double_holds_symmetrized": 0,
+        "overloaded_holds_relieved": 0,
+        "hold_accomp_jacks_broken": 0,
+        "relay_holds_broken": 0,
+        "hold_anchors_tidied": 0,
+    }
+    if not face_events:
+        return face_events, stats
+
+    evs = [dict(e) for e in face_events]
+    evs.sort(key=lambda e: (round(float(e["time"]), 5), float(e["pos"])))
+    sec_per_bar = 240.0 / max(float(bpm), 60.0)
+    min_phys_bar = max(0.125, round(np.ceil((0.145 / sec_per_bar) * 16.0) / 16.0, 6))
+
+    # 1. 对称双黄条镜像排版（同起 <=0.015 小节的两根 HOLD）
+    hold_idxs = [i for i, e in enumerate(evs) if str(e["type"]).upper() == "HOLD"]
+    paired_hold = set()
+    for ii in range(len(hold_idxs)):
+        i1 = hold_idxs[ii]
+        if i1 in paired_hold:
+            continue
+        t1 = float(evs[i1]["time"])
+        same_t = [i1]
+        for jj in range(ii + 1, len(hold_idxs)):
+            i2 = hold_idxs[jj]
+            if abs(float(evs[i2]["time"]) - t1) <= 0.015:
+                same_t.append(i2)
+            else:
+                break
+        if len(same_t) == 2:
+            a, b = same_t
+            paired_hold.add(a)
+            paired_hold.add(b)
+            # 统一尾端（取两者中位/偏短防过长）
+            et_sync = round(min(float(evs[a].get("end_time", t1)), float(evs[b].get("end_time", t1))), 6)
+            if et_sync <= t1 + 0.06:
+                et_sync = round(max(float(evs[a].get("end_time", t1)), float(evs[b].get("end_time", t1))), 6)
+            evs[a]["end_time"] = et_sync
+            evs[b]["end_time"] = et_sync
+
+            ca = float(evs[a]["pos"]) + 0.5 * float(evs[a].get("wid", 1.0))
+            cb = float(evs[b]["pos"]) + 0.5 * float(evs[b].get("wid", 1.0))
+            lo_idx, hi_idx = (a, b) if ca <= cb else (b, a)
+            span = abs(cb - ca)
+            is_downbeat = abs((t1 * 2.0) - round(t1 * 2.0)) < 0.03
+            wid_dh = 1.3 if is_downbeat else 1.2
+            if span >= 2.55 or is_downbeat:
+                cl, cr = 0.75, 4.25
+            elif span >= 1.55:
+                cl, cr = 1.15, 3.85
+            else:
+                cl, cr = 1.55, 3.45
+            evs[lo_idx]["wid"] = wid_dh
+            evs[hi_idx]["wid"] = wid_dh
+            evs[lo_idx]["pos"] = round(float(np.clip(cl - 0.5 * wid_dh, 0.0, 5.0 - wid_dh)), 4)
+            evs[hi_idx]["pos"] = round(float(np.clip(cr - 0.5 * wid_dh, 0.0, 5.0 - wid_dh)), 4)
+            stats["double_holds_symmetrized"] += 1
+
+    # 2. 破除过载单手陪打 + 消除长条期间异手同位硬纵连
+    for i in hold_idxs:
+        if i in paired_hold or str(evs[i]["type"]).upper() != "HOLD":
+            continue
+        h = evs[i]
+        hs = float(h["time"])
+        he = float(h.get("end_time", hs))
+        if he <= hs + 1e-4:
+            continue
+        hw = float(h.get("wid", 1.0))
+        hc = float(h["pos"]) + 0.5 * hw
+
+        # 收集严格落在黄条持续体内的所有陪打音符
+        mid_idxs = [
+            j for j, o in enumerate(evs)
+            if j != i and (hs + 0.020) < float(o["time"]) < (he - 0.015)
+        ]
+        if not mid_idxs:
+            continue
+
+        # 2A. 若陪打中出现高速 1/16+ 蓝键流（>=3 颗且相邻间隔 <=0.09 小节，或高速曲 >=4 颗陪打），释放长条让双手去打！
+        fast_mid = [
+            k for k in range(1, len(mid_idxs))
+            if (float(evs[mid_idxs[k]]["time"]) - float(evs[mid_idxs[k - 1]]["time"])) <= 0.095
+            and str(evs[mid_idxs[k]]["type"]).upper() == "NORMAL"
+        ]
+        is_overloaded = (len(fast_mid) >= 3) or (bpm >= 170.0 and len(mid_idxs) >= 5)
+        if is_overloaded:
+            # 找到高速流开始位置，尝试在高速流之前优雅收尾，否则直接转干净蓝键
+            first_fast_t = float(evs[mid_idxs[fast_mid[0] - 1]]["time"]) if fast_mid else float(evs[mid_idxs[2]]["time"])
+            new_ed = round(np.floor((first_fast_t - 0.0625) * 16.0 + 1e-4) / 16.0, 6)
+            if (new_ed - hs) >= min_phys_bar - 1e-4:
+                h["end_time"] = new_ed
+            else:
+                h["type"] = "NORMAL"
+                h["end_time"] = hs
+            stats["overloaded_holds_relieved"] += 1
+            continue
+
+        # 2B. 若长条本身挤在偏中位置（1.65 <= hc <= 3.35）且有陪打，向远离陪打平均重心的一侧外移留足空间
+        mid_cs = [float(evs[j]["pos"]) + 0.5 * float(evs[j].get("wid", 1.0)) for j in mid_idxs]
+        mean_mc = float(np.mean(mid_cs))
+        if 1.55 <= hc <= 3.45 and (he - hs) >= 0.30:
+            target_c = 0.85 if mean_mc >= hc else 4.15
+            cand_p = round(float(np.clip(target_c - 0.5 * hw, 0.0, 5.0 - hw)), 4)
+            # 确认不撞同拍兄弟键或陪打键
+            clash = any(
+                (abs(float(o["time"]) - hs) <= 0.015 or (hs < float(o["time"]) < he + 0.04))
+                and max(cand_p, float(o["pos"]) - 0.12) < min(cand_p + hw, float(o["pos"]) + float(o.get("wid", 1.0)) + 0.12)
+                for k, o in enumerate(evs) if k != i
+            )
+            if not clash:
+                h["pos"] = cand_p
+                hc = cand_p + 0.5 * hw
+                stats["hold_anchors_tidied"] += 1
+
+        # 2C. 消除长条期间异手连续同位纵连（如 @1.9, @1.9, @1.9 连续 >=2 次同位打桩）
+        mid_taps = [j for j in mid_idxs if str(evs[j]["type"]).upper() == "NORMAL"]
+        free_lo = (hc + 0.5 * hw + 0.65) if hc < 2.5 else 0.55
+        free_hi = 4.45 if hc < 2.5 else (hc - 0.5 * hw - 0.65)
+        if len(mid_taps) >= 2 and (free_hi - free_lo) >= 0.85:
+            prev_c = float(evs[mid_taps[0]]["pos"]) + 0.5 * float(evs[mid_taps[0]].get("wid", 1.0))
+            for k in range(1, len(mid_taps)):
+                j = mid_taps[k]
+                ow = float(evs[j].get("wid", 1.0))
+                oc = float(evs[j]["pos"]) + 0.5 * ow
+                if abs(oc - prev_c) < 0.35:
+                    # 推向空闲半屏另一端，形成顺手单手小摆动
+                    alt_c = (free_lo + 0.25 * (free_hi - free_lo)) if prev_c > 0.5 * (free_lo + free_hi) else (free_lo + 0.78 * (free_hi - free_lo))
+                    alt_p = round(float(np.clip(alt_c - 0.5 * ow, 0.0, 5.0 - ow)), 4)
+                    # 不撞同拍兄弟
+                    sib_hit = any(
+                        m != j and abs(float(evs[m]["time"]) - float(evs[j]["time"])) <= 0.015
+                        and max(alt_p, float(evs[m]["pos"]) - 0.08) < min(alt_p + ow, float(evs[m]["pos"]) + float(evs[m].get("wid", 1.0)) + 0.08)
+                        for m in range(len(evs))
+                    )
+                    if not sib_hit:
+                        evs[j]["pos"] = alt_p
+                        oc = alt_p + 0.5 * ow
+                        stats["hold_accomp_jacks_broken"] += 1
+                prev_c = oc
+
+    # 3. 节制连续单手长押接力（>=3 根间隔 <=0.14 小节的单黄条连环接力时，释放第 3 根转干净蓝键）
+    single_holds = [i for i in hold_idxs if i not in paired_hold and str(evs[i]["type"]).upper() == "HOLD"]
+    streak = 1
+    for k in range(1, len(single_holds)):
+        prev_h = evs[single_holds[k - 1]]
+        cur_h = evs[single_holds[k]]
+        gap = float(cur_h["time"]) - float(prev_h.get("end_time", prev_h["time"]))
+        if -0.02 <= gap <= 0.145:
+            streak += 1
+            if streak >= 3:
+                cur_h["type"] = "NORMAL"
+                cur_h["end_time"] = float(cur_h["time"])
+                streak = 0
+                stats["relay_holds_broken"] += 1
+        else:
+            streak = 1
+
+    return evs, stats
+
+
 def guard_hold_tail_clearance(
     face_events: List[Dict],
     min_clearance_bar: float = 0.0625,
     min_hold_bar: float = 0.125,
+    bpm: float = 160.0,
 ) -> Tuple[List[Dict], Dict[str, int]]:
-    """长条防嵌套 + 尾判清场 + 黄条体横向防碰撞三重守护（根治「黄条里塞黄条」「长条结尾塞一颗」「蓝键插穿黄条体」）。
+    """长条防嵌套 + 分手型尾判清场 + 蚊子腿无条件清扫 + 黄条体横向防碰撞四重守护。
 
-    阶段 1（反嵌套黄条）：允许同起同落的对称双长条，但严禁交错嵌套长条（前一根黄条未结束就起新黄条）；
-    阶段 2（尾判清场）：循环回退每根 HOLD 尾点，确保尾后 min_clearance_bar 内无任何贴脸撞键；
-    阶段 3（黄条体横向防碰撞兜底）：数学保证全谱零黄条体横向重叠——凡在活跃黄条期间横向撞进
-    [h_pos - 0.08, h_pos + h_wid + 0.08] 的音符，优先平移至最近无碰撞合法空位（避开同拍兄弟键与全部活跃黄条），
-    若被多押完全夹死则优雅提前收尾该黄条。
+    阶段 1（反嵌套黄条）：允许同起同落的对称双长条，严禁交错嵌套长条；
+    阶段 2（V1.2.3 尊重无尾判的分手型清场）：
+      - Dynamix 没有尾判，仅当后续音符在同手/同轨（|Δcenter| < 1.65）、或多押重拍、或本条为双黄条时，
+        才要求尾后留足 1/16 抬手间隙；异手在屏幕另一侧接拍时允许黄条完整拉满整拍（0.25/0.5/1.0）！
+      - 无条件清理残余 < min_hold_bar（按 BPM 保证 >=145ms，慢曲弱拍短切分除外）的蚊子腿短黄条；
+    阶段 3（黄条体横向防碰撞兜底）：数学保证全谱零黄条体横向重叠。
     """
     stats = {
         "nested_holds_fixed": 0,
@@ -1103,6 +1514,8 @@ def guard_hold_tail_clearance(
         return face_events, stats
 
     evs = [dict(e) for e in face_events]
+    sec_per_bar = 240.0 / max(float(bpm), 60.0)
+    eff_min_hold = max(min_hold_bar, round(np.ceil((0.145 / sec_per_bar) * 16.0) / 16.0, 6))
 
     # 阶段 1：按起始时间顺序严查并消除所有交错嵌套长条（黄条里塞黄条）
     hold_indices = sorted(
@@ -1113,18 +1526,15 @@ def guard_hold_tail_clearance(
     for idx in hold_indices:
         cur = evs[idx]
         cur_st = float(cur["time"])
-        # 清理已经完全结束且留够 1/16 间隙的旧长条
         active_holds = [
             ai for ai in active_holds
             if str(evs[ai]["type"]).upper() == "HOLD"
             and float(evs[ai].get("end_time", evs[ai]["time"])) + min_clearance_bar - 1e-4 > cur_st
         ]
-        # 检查是否与当前活跃长条发生交错嵌套（排除同拍对称双黄条 |st1 - st2| <= 0.015）
         staggered = [ai for ai in active_holds if abs(cur_st - float(evs[ai]["time"])) > 0.015]
         if staggered:
-            # 优先尝试优雅提前收尾前面所有交错长条（前提是每根截断后仍 >= min_hold_bar）
             can_trim_all = all(
-                (round(np.floor((cur_st - min_clearance_bar) * 16.0 + 1e-4) / 16.0, 6) - float(evs[ai]["time"])) >= min_hold_bar - 1e-4
+                (round(np.floor((cur_st - min_clearance_bar) * 16.0 + 1e-4) / 16.0, 6) - float(evs[ai]["time"])) >= eff_min_hold - 1e-4
                 for ai in staggered
             )
             if can_trim_all:
@@ -1135,7 +1545,6 @@ def guard_hold_tail_clearance(
                 active_holds = [ai for ai in active_holds if ai not in staggered]
                 active_holds.append(idx)
             else:
-                # 若前条刚起不久，直接将内嵌的后起黄条转为干净蓝 Tap（保持前条完整，绝不黄条套黄条）
                 cur["type"] = "NORMAL"
                 cur["end_time"] = cur_st
                 stats["nested_holds_fixed"] += 1
@@ -1143,24 +1552,55 @@ def guard_hold_tail_clearance(
         else:
             active_holds.append(idx)
 
-    # 阶段 2：收集所有音符的起始小节时间列表，清场长条尾判
+    # 预统计各拍点的多押数与双黄条集合，用于阶段 2 分手型尾判清场
+    chord_cnt_by_t: Dict[float, int] = {}
+    double_hold_set = set()
+    for i, e in enumerate(evs):
+        k_t = round(float(e["time"]), 4)
+        chord_cnt_by_t[k_t] = chord_cnt_by_t.get(k_t, 0) + 1
+    for i, h in enumerate(evs):
+        if str(h["type"]).upper() == "HOLD":
+            if any(j != i and str(evs[j]["type"]).upper() == "HOLD" and abs(float(evs[j]["time"]) - float(h["time"])) <= 0.015 for j in range(len(evs))):
+                double_hold_set.add(i)
+
+    # 阶段 2：分手型尾判清场 + 无条件蚊子腿短黄条清扫
     for i, h in enumerate(evs):
         if str(h["type"]).upper() != "HOLD":
             continue
         st = float(h["time"])
         ed = float(h.get("end_time", st))
-        if ed <= st + 1e-4:
+        hc = float(h["pos"]) + 0.5 * float(h.get("wid", 1.0))
+        is_dbl_h = i in double_hold_set
+
+        # 允许慢曲弱拍反拍短切分黄条短至 1/16（仅当紧接下一拍有音符），其余严格要求 >= eff_min_hold
+        is_valid_pickup = (
+            bpm <= 145.0
+            and abs((st * 8.0) - round(st * 8.0)) < 0.04
+            and abs((st * 4.0) - round(st * 4.0)) > 0.10
+            and any(j != i and 0.01 <= (float(o["time"]) - ed) <= 0.10 for j, o in enumerate(evs))
+        )
+        req_min = 0.0625 if is_valid_pickup else eff_min_hold
+        if ed - st < req_min - 1e-4:
+            h["type"] = "NORMAL"
+            h["end_time"] = st
+            stats["short_holds_to_tap"] += 1
             continue
 
-        # 循环安全回退，直到尾点及尾后 min_clearance_bar 内没有任何其他音符（避免回退1/16后又撞到前一颗1/16）
         trimmed = False
         while ed > st + 1e-4:
-            conflict_ts = [
-                float(o["time"])
-                for j, o in enumerate(evs)
-                if j != i
-                and (ed - 0.030) <= float(o["time"]) <= (ed + min_clearance_bar - 1e-4)
-            ]
+            conflict_ts = []
+            for j, o in enumerate(evs):
+                if j == i:
+                    continue
+                ot = float(o["time"])
+                if not ((ed - 0.030) <= ot <= (ed + min_clearance_bar - 1e-4)):
+                    continue
+                oc = float(o["pos"]) + 0.5 * float(o.get("wid", 1.0))
+                o_chord = chord_cnt_by_t.get(round(ot, 4), 1)
+                # 仅同手/近轨（|Δc| < 1.65）、多押、或双黄条收尾需要提前 1/16 抬手清场；
+                # 异手在另一半屏落键且非同刻撞尾（ot > ed - 0.005）时允许黄条拉满整拍！
+                if is_dbl_h or o_chord >= 2 or abs(oc - hc) < 1.65:
+                    conflict_ts.append(ot)
             if not conflict_ts:
                 break
             earliest_conflict = min(conflict_ts)
@@ -1170,7 +1610,7 @@ def guard_hold_tail_clearance(
                 new_ed = round(ed - min_clearance_bar, 6)
             ed = new_ed
             trimmed = True
-            if ed - st < min_hold_bar - 1e-4:
+            if ed - st < req_min - 1e-4:
                 h["type"] = "NORMAL"
                 h["end_time"] = st
                 stats["short_holds_to_tap"] += 1

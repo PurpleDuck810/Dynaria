@@ -371,6 +371,8 @@ def decode_v07_sides(
     right_events: List[Dict] = []
     l_busy_until = -1
     r_busy_until = -1
+    l_hold_cnt = 0
+    r_hold_cnt = 0
     l_prev_t, r_prev_t = -999, -999
     l_prev_slot: Optional[int] = None
     r_prev_slot: Optional[int] = None
@@ -609,7 +611,23 @@ def decode_v07_sides(
                 ntype = "CHAIN"
                 wid = _pick_dynamic_width(True, cur_sc)
             elif reg_id == REGION_TO_ID["PAD"]:
-                ntype = "HOLD" if float(tp_arr[t, 3]) > float(tp_arr[t, 1]) else "NORMAL"
+                # V1.2.3 侧面 PAD 黄条克制护栏：
+                # 防止在合成器/厚重曲风下 85%+ 侧面 PAD 全部塌缩成长黄条墙；
+                # 仅当黄条头明显胜出（>=1.25x NORMAL 且 >=0.34）、延音体有持续支撑、距上根侧黄条留够 1/4 小节呼吸间隙，
+                # 且该侧黄条占比未超 35%（超 35% 需 >=1.9x 压倒性置信）时才落侧黄条。
+                p_h_s = float(tp_arr[t, 3])
+                p_n_s = float(tp_arr[t, 1])
+                side_evs_cur = left_events if side_key == "left" else right_events
+                side_h_cur = l_hold_cnt if side_key == "left" else r_hold_cnt
+                side_busy_cur = l_busy_until if side_key == "left" else r_busy_until
+                h_ratio_cur = side_h_cur / max(1, len(side_evs_cur))
+                need_mult = 1.90 if (side_h_cur >= 3 and h_ratio_cur >= 0.34) else 1.25
+                has_sustain_body = (t + 6 < t_len) and (float(hb_arr[t + 1 : min(t_len, t + 7)].mean()) >= 0.44)
+                cool_ok = (t - side_busy_cur) >= max(6, grid_div // 4)
+                if p_h_s >= max(p_n_s * need_mult, 0.34) and has_sustain_body and cool_ok:
+                    ntype = "HOLD"
+                else:
+                    ntype = "NORMAL"
                 wid = _pick_dynamic_width(False, cur_sc) if ntype == "NORMAL" else 2.0
             else:
                 tid = int(np.argmax(tp_arr[t, 1:4]))
@@ -619,15 +637,16 @@ def decode_v07_sides(
             end_bar = bar
             end_t = t
             if ntype == "HOLD":
-                end_t = t + max(6, grid_div // 8)
-                while end_t < t_len - 1 and float(hb_arr[end_t]) >= 0.42 and (end_t - t) < grid_div * 2:
+                min_side_h = max(6, grid_div // 8)
+                end_t = t + 1
+                while end_t < t_len - 1 and float(hb_arr[end_t]) >= 0.44 and (end_t - t) < grid_div * 2:
                     # 若后续帧正面出键叠加本侧长条会突破总指力上限，提前安全释放侧面长条防违章
                     if (front_hits[end_t] + front_holds[end_t] + 1) > max_fingers:
                         break
                     end_t += 1
                 end_t = int(round(end_t / 3.0)) * 3
                 end_t = min(end_t, t_len - 1)
-                if end_t - t < 6:
+                if end_t - t < min_side_h:
                     ntype = "NORMAL"
                     end_t = t
                 else:
@@ -641,6 +660,7 @@ def decode_v07_sides(
                 l_prev_t = t
                 if ntype == "HOLD":
                     l_busy_until = end_t
+                    l_hold_cnt += 1
                 pos_val = round(2.5 - wid * 0.5, 4) if (is_mix and wid >= 5.0) else _slot5_to_side_pos(slot, wid, is_mixer=is_mix)
                 left_events.append({"type": ntype, "time": bar, "end_time": end_bar, "pos": pos_val, "wid": wid, "_score": sc_l})
             else:
@@ -649,6 +669,7 @@ def decode_v07_sides(
                 r_prev_t = t
                 if ntype == "HOLD":
                     r_busy_until = end_t
+                    r_hold_cnt += 1
                 pos_val = round(2.5 - wid * 0.5, 4) if (is_mix and wid >= 5.0) else _slot5_to_side_pos(slot, wid, is_mixer=is_mix)
                 right_events.append({"type": ntype, "time": bar, "end_time": end_bar, "pos": pos_val, "wid": wid, "_score": sc_r})
 

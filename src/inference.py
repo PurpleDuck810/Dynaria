@@ -37,6 +37,7 @@ from src.model_v07_side import parse_region_id
 from src.model_v11_unified import UnifiedOnsetV11
 from src.onset_refine import (
     apply_dynamic_stem_gains,
+    apply_human_charting_polish,
     apply_physical_stem_gains,
     build_dynamic_gain_curve,
     cleanup_chain_sandwiches,
@@ -48,6 +49,7 @@ from src.onset_refine import (
     estimate_accurate_bpm,
     estimate_calibrated_nps,
     guard_hold_tail_clearance,
+    polish_front_holds,
     refine_v05_skeleton,
     scale_face_events_bars,
 )
@@ -88,7 +90,7 @@ class GenerationConfig:
     threshold: float = 0.0
     chord_bias: float = -0.15
     triple_bias: float = -0.08
-    hold_boost: float = 1.35
+    hold_boost: float = 1.12
     chain_scale: float = 1.0
     temperature: float = 0.82
     cfg_scale: float = 1.25
@@ -516,7 +518,25 @@ def _generate(
         front_events, left_events, right_events,
         front_type_probs=preds["front_type"], grid_div=grid_div,
     )
-    front_events, hold_guard_stats = guard_hold_tail_clearance(front_events)
+    front_events, craft_stats = apply_human_charting_polish(
+        front_events, left_events, right_events,
+        stem_feats_raw=stem_feats_raw, grid_div=grid_div,
+        left_region=config.left_region, right_region=config.right_region,
+    )
+    if any(craft_stats.values()):
+        log(
+            f"[人工手法精修] 乐句镜像呼应={craft_stats['mirrored_phrases']}段({craft_stats['mirrored_notes']}颗) | "
+            f"正侧双押宽键暗示={craft_stats['accent_wide_side']} | 强拍大小键={craft_stats['accent_wide_downbeat']}"
+        )
+    front_events, hold_polish_stats = polish_front_holds(front_events, bpm=bpm)
+    if any(hold_polish_stats.values()):
+        log(
+            f"[正面 HOLD 人类化精修] 双黄条镜像={hold_polish_stats['double_holds_symmetrized']} | "
+            f"过载陪打释放={hold_polish_stats['overloaded_holds_relieved']} | "
+            f"陪打纵连破除={hold_polish_stats['hold_accomp_jacks_broken']} | "
+            f"连环长押节制={hold_polish_stats['relay_holds_broken']}"
+        )
+    front_events, hold_guard_stats = guard_hold_tail_clearance(front_events, bpm=bpm)
     if hold_guard_stats.get("hold_body_overlaps_fixed", 0) > 0:
         log(f"[黄条体防碰撞终审] 自动修正黄条体碰撞={hold_guard_stats['hold_body_overlaps_fixed']}处")
 

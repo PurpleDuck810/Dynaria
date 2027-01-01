@@ -82,7 +82,7 @@ def main() -> None:
     parser.add_argument("--threshold", type=float, default=0.0, help="手动正面阈值（<=0 启用全定数自适应二分校准）")
     parser.add_argument("--chord-bias", type=float, default=-0.15)
     parser.add_argument("--triple-bias", type=float, default=-0.08)
-    parser.add_argument("--hold-boost", type=float, default=1.35)
+    parser.add_argument("--hold-boost", type=float, default=1.12)
     parser.add_argument("--chain-scale", type=float, default=1.0)
     parser.add_argument("--temperature", type=float, default=0.82)
     parser.add_argument("--cfg-scale", type=float, default=1.25)

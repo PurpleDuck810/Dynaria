@@ -202,24 +202,56 @@ def decode_v11_front_skeleton(
         end_sec = start_sec
 
         if type_id == 2:
-            # 支持 1/16~1/8 短 Hold（最短 3 格 = 1/16 小节 = 0.25 拍），最长 3 小节
-            min_h = max(3, grid_div // 16)
-            end_t = t + min_h
-            while end_t < t_len - 1 and front_hold[end_t] >= 0.42 and (end_t - t) < grid_div * 3:
-                end_t += 1
-            end_t = max(t + min_h, int(round(end_t / 3.0)) * 3)
-            end_t = min(end_t, t_len - 1)
-            end_bar = round(end_t / float(grid_div), 6)
-            if end_bar_filter is not None:
-                end_bar = min(end_bar, end_bar_filter)
-            end_sec = end_bar * sec_per_bar + offset_sec
+            # V1.2.3 人类化 HOLD 长度解码：
+            # 1. 常规黄条按物理时长设底线 >= 145ms（至少 1/8 小节 = 6 格），彻底根除高速曲 70ms 蚊子腿短黄条；
+            # 2. 仅允许慢速曲（<=145 BPM）弱拍反拍（1/8 奇拍）上的高置信短切分黄条短至 1/16 小节（3 格）；
+            # 3. 若模型预测的延音体不足最小长度，直接优雅降级为干净蓝键 NORMAL，绝不硬凑短碎黄条。
+            min_phys_steps = max(6, int(np.ceil((0.145 / max(sec_per_bar, 0.25)) * grid_div / 3.0)) * 3)
+            is_low_bpm_pickup = (
+                bpm <= 145.0
+                and (t % 6 == 0)
+                and (t % 12 != 0)
+                and float(front_type[t, 3]) >= 0.58
+            )
+            min_h = 3 if is_low_bpm_pickup else min_phys_steps
+            # 扫描真实延音体长度（不再硬塞 min_h 兜底，让不足延音的拍自然回退为 NORMAL）
+            raw_end_t = t + 1
+            while raw_end_t < t_len - 1 and front_hold[raw_end_t] >= 0.42 and (raw_end_t - t) < grid_div * 3:
+                raw_end_t += 1
+            sustain_steps = raw_end_t - t
+            if sustain_steps < max(3, min_h - 1):
+                # 延音体太短：实为重音蓝键而非真长条，降级回 NORMAL
+                type_id = 0
+                type_name = "NORMAL"
+                is_twh = False
+                end_bar = start_bar
+                end_sec = start_sec
+            else:
+                end_t = max(t + min_h, int(round(raw_end_t / 3.0)) * 3)
+                end_t = min(end_t, t_len - 1)
+                end_bar = round(end_t / float(grid_div), 6)
+                if end_bar_filter is not None:
+                    end_bar = min(end_bar, end_bar_filter)
+                end_sec = end_bar * sec_per_bar + offset_sec
 
+        # V1.2.3 释放人类招牌「对称双黄条」：
+        # 当双押拍本身高置信为 HOLD、时长 >= 3/16 小节，且长条期间正面基本留空（双手合按无需单手陪打）时，
+        # 优先释放对称双黄条而非千篇一律的 Hold+Tap 混押！
+        has_open_interior = False
+        if type_id == 2 and n_notes == 2:
+            e_step = int(min(t_len - 1, round(end_bar * grid_div)))
+            if e_step > t + 3:
+                has_open_interior = float(p_any[t + 2 : max(t + 3, e_step - 1)].max()) < (threshold + 0.04)
+            else:
+                has_open_interior = True
         allow_double_hold = (
             type_id == 2
             and n_notes == 2
-            and not is_twh
-            and float(front_type[t, 3]) >= 0.65
-            and (end_bar - start_bar) >= 0.25 - 1e-4
+            and (end_bar - start_bar) >= 0.18 - 1e-4
+            and (
+                (not is_twh and float(front_type[t, 3]) >= 0.48)
+                or (has_open_interior and float(front_type[t, 3]) >= 0.42 and float(front_twh[t]) < 0.62)
+            )
         )
         for k in range(n_notes):
             if type_id == 2 and k > 0 and not allow_double_hold:

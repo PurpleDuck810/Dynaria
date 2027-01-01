@@ -102,6 +102,63 @@ class InferenceTests(unittest.TestCase):
         self.assertEqual(st_r2["dual_sweep_windows"], 0)
         self.assertGreater(st_r2["isolated_sim_pruned"], 0)
 
+    def test_humanized_hold_polish_and_tail_clearance(self):
+        from src.onset_refine import guard_hold_tail_clearance, polish_front_holds
+
+        # 1. 歪斜双黄条镜像对称 + 异手同位陪打纵连破除
+        evs = [
+            {"type": "HOLD", "time": 1.0, "end_time": 1.25, "pos": 0.0, "wid": 1.0},
+            {"type": "HOLD", "time": 1.0, "end_time": 1.25, "pos": 2.2, "wid": 1.0},
+            {"type": "HOLD", "time": 2.0, "end_time": 2.5, "pos": 3.5, "wid": 1.0},
+            {"type": "NORMAL", "time": 2.125, "end_time": 2.125, "pos": 1.4, "wid": 1.0},
+            {"type": "NORMAL", "time": 2.25, "end_time": 2.25, "pos": 1.4, "wid": 1.0},
+        ]
+        polished, st_p = polish_front_holds(evs, bpm=160.0)
+        self.assertEqual(st_p["double_holds_symmetrized"], 1)
+        dh = [e for e in polished if e["type"] == "HOLD" and e["time"] == 1.0]
+        self.assertEqual(len(dh), 2)
+        c0 = dh[0]["pos"] + 0.5 * dh[0]["wid"]
+        c1 = dh[1]["pos"] + 0.5 * dh[1]["wid"]
+        self.assertAlmostEqual(c0 + c1, 5.0, places=2)
+        self.assertGreaterEqual(st_p["hold_accomp_jacks_broken"], 1)
+
+        # 2. 蚊子腿短黄条无条件转蓝 + 异手无尾判拉满整拍 vs 同手留1/16间隙
+        evs2 = [
+            {"type": "HOLD", "time": 1.0, "end_time": 1.0625, "pos": 0.5, "wid": 1.0},  # 210 BPM 下仅 71ms
+            {"type": "HOLD", "time": 2.0, "end_time": 2.5, "pos": 0.2, "wid": 1.0},     # 左手长条，右手接 2.5
+            {"type": "NORMAL", "time": 2.5, "end_time": 2.5, "pos": 3.6, "wid": 1.0},   # 异手远端 -> 不截断
+            {"type": "HOLD", "time": 3.0, "end_time": 3.5, "pos": 0.2, "wid": 1.0},     # 左手长条，同手接 3.5
+            {"type": "NORMAL", "time": 3.5, "end_time": 3.5, "pos": 0.4, "wid": 1.0},   # 同手近端 -> 退 1/16
+        ]
+        guarded, st_g = guard_hold_tail_clearance(evs2, bpm=210.0)
+        self.assertEqual(guarded[0]["type"], "NORMAL")
+        self.assertAlmostEqual(guarded[1]["end_time"], 2.5, places=4)
+        self.assertAlmostEqual(guarded[3]["end_time"], 3.4375, places=4)
+        self.assertGreaterEqual(st_g["short_holds_to_tap"], 1)
+
+    def test_human_charting_polish_accent_and_mirror(self):
+        from src.onset_refine import apply_human_charting_polish
+
+        # 构造 4 小节相同 Chroma 旋律 + 相同节奏型（应触发 2 小节镜像）+ 正侧双押（应加宽至 1.35）
+        stems = np.zeros((4 * 48, 4, 81), dtype=np.float32)
+        stems[:, :, 65] = 0.8
+        stems[:, 3, 66] = 1.0  # 稳定 Chroma 保证 2 小节相似度 = 1.0
+        front = []
+        for b in (0.0, 2.0):
+            for k, rel in enumerate((0.0, 0.25, 0.5, 0.75, 1.0, 1.5)):
+                front.append({"type": "NORMAL", "time": b + rel, "end_time": b + rel, "pos": 0.5 + 0.3 * k, "wid": 1.0})
+        right = [{"type": "NORMAL", "time": 0.25, "end_time": 0.25, "pos": 1.5, "wid": 2.0}]
+        out, st = apply_human_charting_polish(front, [], right, stem_feats_raw=stems, grid_div=48, left_region="MIXER", right_region="PAD")
+        self.assertEqual(st["mirrored_phrases"], 1)
+        self.assertGreaterEqual(st["accent_wide_side"], 1)
+        # 验证 Bar 0.25 与右 PAD 同刻被加宽至 1.35
+        n_025 = next(e for e in out if abs(e["time"] - 0.25) < 1e-4)
+        self.assertAlmostEqual(n_025["wid"], 1.35, places=2)
+        # 验证 Bar 2.5 与 Bar 0.5 互为左右镜像（c0 + c2 == 5.0）
+        n_05 = next(e for e in out if abs(e["time"] - 0.5) < 1e-4)
+        n_25 = next(e for e in out if abs(e["time"] - 2.5) < 1e-4)
+        self.assertAlmostEqual((n_05["pos"] + 0.5 * n_05["wid"]) + (n_25["pos"] + 0.5 * n_25["wid"]), 5.0, places=2)
+
     def test_cache_hit_does_not_recompute(self):
         with tempfile.TemporaryDirectory() as folder:
             cache = AudioCache(Path(folder), Path(folder) / "features.npz")
