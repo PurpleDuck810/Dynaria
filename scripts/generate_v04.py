@@ -218,9 +218,41 @@ def run_stage2_layout(
     recent_hand_bins: List[List[int]] = [[], []]
     recent_global_bins: List[int] = []
     recent_chord_bins: List[int] = []
+    mono_dir = 0
+    mono_streak = 0
     jumptrill_side = 0  # 0=左半双押, 1=右半双押（仅用于 JUMPTRILL 连续双押对拍温和引导，绝不锁死4K轨道）
     last_jt_bar = -9.0
     out_events: List[Dict] = []
+
+    # V1.2.4 定轴陪打（左锚右旋 / 右锚左旋）段落预检测：
+    # 仅在「1/4 恒定主拍 + 中速非1/16过载旋律（相邻非正拍间隔 >=115ms）」的 2 小节乐句中挑选最多 3 处，
+    # 绝不在 210 BPM 高速 1/16 Drop 流里硬锁单手导致 3 连短纵！
+    anchor_phrase_hand: Dict[int, int] = {}  # phrase_2bar_idx -> 0(左锚) or 1(右锚)
+    phrase_buckets: Dict[int, List[Dict]] = {}
+    for ev_s in skeleton:
+        p2 = int(float(ev_s["start_bar"]) // 2.0)
+        phrase_buckets.setdefault(p2, []).append(ev_s)
+    last_anchor_p2 = -99
+    anchor_toggle = 0
+    for p2 in sorted(phrase_buckets.keys()):
+        if len(anchor_phrase_hand) >= 3 or (p2 - last_anchor_p2) < 4:
+            continue
+        pevs = phrase_buckets[p2]
+        singles = [e for e in pevs if e["chord_size"] == 1 and e["type"] == "NORMAL"]
+        if len(singles) < 10 or len(pevs) > 26:
+            continue
+        q_ev = [e for e in singles if abs(float(e["start_bar"]) * 4.0 - round(float(e["start_bar"]) * 4.0)) < 0.04]
+        off_ev = [e for e in singles if abs(float(e["start_bar"]) * 4.0 - round(float(e["start_bar"]) * 4.0)) >= 0.04]
+        chord_cnt = sum(1 for e in pevs if e["chord_size"] >= 2)
+        # 严格检查：非正拍旋律之间不能有 <115ms 连续快打，确保另一只手单手弹旋律完全顺手不卡手
+        has_fast_off = any(
+            (off_ev[k]["start_sec"] - off_ev[k - 1]["start_sec"]) < 0.115
+            for k in range(1, len(off_ev))
+        )
+        if len(q_ev) >= 6 and len(off_ev) >= 5 and chord_cnt <= 3 and not has_fast_off:
+            anchor_phrase_hand[p2] = anchor_toggle % 2
+            anchor_toggle += 1
+            last_anchor_p2 = p2
 
     layout_model.eval()
     for ev_idx, ev in enumerate(skeleton):
@@ -267,12 +299,22 @@ def run_stage2_layout(
             h_logits = out["hand_logits"][0, -1].float().cpu().numpy()
 
         # 1. 受物理状态机保护的手位决策
+        cur_p2 = int(float(ev["start_bar"]) // 2.0)
+        in_anchor_phrase = (cur_p2 in anchor_phrase_hand) and (ev["chord_size"] == 1) and (ev["type"] == "NORMAL")
+        is_on_quarter = abs(float(ev["start_bar"]) * 4.0 - round(float(ev["start_bar"]) * 4.0)) < 0.04
+        is_anchor_beat = in_anchor_phrase and is_on_quarter
+        anchor_h = anchor_phrase_hand.get(cur_p2, -1)
+
         h_mask = sm.valid_hand_mask(t_sec)
         if ev["chord_size"] >= 2:
             # 多押按左→右顺序明确分配左手/右手
             chosen_hand = 0 if ev["chord_idx"] < ev["chord_size"] // 2 else 1
             if not h_mask[chosen_hand] and h_mask[1 - chosen_hand]:
                 chosen_hand = 1 - chosen_hand
+        elif is_anchor_beat and h_mask[anchor_h]:
+            chosen_hand = anchor_h
+        elif in_anchor_phrase and (not is_on_quarter) and h_mask[1 - anchor_h]:
+            chosen_hand = 1 - anchor_h
         else:
             masked_h = np.where(h_mask, h_logits, -1e9)
             chosen_hand = int(np.argmax(masked_h))
@@ -304,9 +346,12 @@ def run_stage2_layout(
         adj_logits = p_logits.copy()
         coords = np.arange(NUM_POS_BINS, dtype=np.float32)
 
-        # 1. 单手防纵连复读惩罚（叠键模式下放宽，保留意图明确的短纵连）
+        # 1. 单手防纵连复读惩罚（叠键模式或定轴陪打的定轴拍豁免惩罚，保留清晰「左锚右旋/右锚左旋」）
         recent = recent_hand_bins[chosen_hand]
-        if recent and not is_chordjack:
+        if is_anchor_beat:
+            target_anchor_bin = 3.0 if anchor_h == 0 else 17.0
+            adj_logits += 2.8 * np.exp(-0.5 * ((coords - target_anchor_bin) / 1.4) ** 2)
+        elif recent and not is_chordjack:
             rep_scale = 0.45 if (is_jumptrill or is_splittrill) else 1.0
             for back_i, rb in enumerate(reversed(recent[-4:])):
                 decay = (0.72 ** back_i) * rep_scale
@@ -316,8 +361,8 @@ def run_stage2_layout(
                 if rb + 1 < NUM_POS_BINS:
                     adj_logits[rb + 1] -= 0.45 * decay
 
-        # 2. 跨手反 121212 (A-B-A-B) 与中轴死锁惩罚（滚指模式下不压制周期回卷）
-        if ev["chord_size"] == 1 and len(recent_global_bins) >= 2 and not is_roll:
+        # 2. 跨手反 121212 (A-B-A-B) 与中轴死锁惩罚（仅定轴拍本身豁免，旋律手仍受防重复保护）
+        if ev["chord_size"] == 1 and len(recent_global_bins) >= 2 and not is_roll and not is_anchor_beat:
             for back_i, gb in enumerate(reversed(recent_global_bins[-3:])):
                 decay = 0.70 ** back_i
                 lo_g = max(0, gb - 1)
@@ -356,30 +401,34 @@ def run_stage2_layout(
                 hi_c = min(NUM_POS_BINS, cb + 2)
                 adj_logits[lo_c:hi_c] -= 1.40 * decay
 
-        # 4. 每 2 小节乐句空间配置轮换（响应谱师「旋律重复高时每2小节换配置」习惯）
-        #    Phase 0: 左→右推进楼梯 | Phase 1: 右→左回拉楼梯 | Phase 2: 左区主奏对比 | Phase 3: 中心发散波浪
+        # 4. 每 2 小节乐句空间配置轮换（V1.2.4：移除连续 4 小节机械左右雨刷爬梯，避免 Hypertrance 琶音曲全写楼梯水谱）
         bar_val = float(ev["start_bar"])
         phrase_idx = int(bar_val // 2.0) % 4
         phrase_prog = (bar_val % 2.0) / 2.0  # 0.0 -> 1.0
+        is_stair_grammar = (pattern_seq is not None and cur_pid == 5)
         if ev["chord_size"] == 1:
             if phrase_idx == 0:
-                anchor = 3.0 + 14.0 * phrase_prog          # 左 -> 右流畅爬梯
+                anchor = 10.0 + 6.5 * np.sin(phrase_prog * 2.0 * np.pi)   # 中心发散波浪
             elif phrase_idx == 1:
-                anchor = 17.0 - 14.0 * phrase_prog         # 右 -> 左镜像回拉
+                # 左右半屏宽跨度切分对比（而非反向机械爬梯）
+                q_even = int(round(bar_val * 4.0)) % 2 == 0
+                anchor = 5.0 if q_even else 15.0
             elif phrase_idx == 2:
-                anchor = 5.5 + 5.0 * np.sin(phrase_prog * 2.0 * np.pi)   # 左半屏主奏波动
+                anchor = (3.5 + 13.0 * phrase_prog) if is_stair_grammar else (6.0 + 4.5 * np.cos(phrase_prog * 2.0 * np.pi))
             else:
-                anchor = 10.0 + 7.5 * np.cos(phrase_prog * 2.0 * np.pi)  # 宽幅对称波浪
-            # V0.9 语法序列启用时，弱化固定 2 小节机械波浪偏置，避免压制模型自主键型表达
-            wave_gain = (0.30 if cur_pid > 0 else 0.55) if pattern_seq is not None else 1.15
+                anchor = 14.0 - 5.5 * np.sin(phrase_prog * 2.0 * np.pi)   # 右偏不对称波浪
+            wave_gain = (0.24 if cur_pid > 0 else 0.42) if pattern_seq is not None else 0.85
             adj_logits += wave_gain * np.exp(-0.5 * ((coords - anchor) / 4.2) ** 2)
 
-        # 5. 旋律音高趋势引导（接入 MIDI 后无八度折返，加大引导权重让走势真正跟旋律走）
+        # 5. 旋律音高趋势引导（V1.2.4：单调同向推进 >=4 步且非楼梯语法时主动折返变奏，打破连续琶音无脑顺楼梯）
         pitch_th = 0.018 if midi_pitch_curve is not None else 0.03
-        pitch_gain = 1.35 if midi_pitch_curve is not None else 0.55
+        pitch_gain = 1.15 if midi_pitch_curve is not None else 0.50
         if abs(dpitch) > pitch_th and len(recent_global_bins) > 0:
             direction = 1.0 if dpitch > 0 else -1.0
-            step_jump = np.clip(abs(dpitch) * 28.0, 2.0, 5.0)
+            if mono_streak >= 4 and not is_stair_grammar and direction * mono_dir > 0:
+                direction = -direction
+                pitch_gain *= 0.65
+            step_jump = np.clip(abs(dpitch) * 26.0, 2.0, 5.0)
             target_b = np.clip(recent_global_bins[-1] + direction * step_jump, 0, NUM_POS_BINS - 1)
             adj_logits += pitch_gain * np.exp(-0.5 * ((coords - target_b) / 3.0) ** 2)
 
@@ -398,6 +447,16 @@ def run_stage2_layout(
         if len(recent_hand_bins[chosen_hand]) > 8:
             recent_hand_bins[chosen_hand].pop(0)
         if ev["chord_size"] == 1:
+            if recent_global_bins:
+                step_d = chosen_bin - recent_global_bins[-1]
+                cur_d = 1 if step_d > 0 else (-1 if step_d < 0 else 0)
+                if cur_d != 0 and cur_d == mono_dir:
+                    mono_streak += 1
+                elif cur_d != 0:
+                    mono_dir = cur_d
+                    mono_streak = 1
+                else:
+                    mono_streak = 0
             recent_global_bins.append(chosen_bin)
             if len(recent_global_bins) > 12:
                 recent_global_bins.pop(0)

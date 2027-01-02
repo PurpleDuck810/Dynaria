@@ -351,12 +351,12 @@ def write_cmap_xml(
     ET.SubElement(root, "m_mapID").text = f"_map_{title}_{diff_suffix}"
 
     tag_map = {"front": "m_notes", "left": "m_notesLeft", "right": "m_notesRight"}
-    next_id = 0
     total_assets = 0
 
     for face in ("front", "left", "right"):
         outer = ET.SubElement(root, tag_map[face])
         inner = ET.SubElement(outer, "m_notes")
+        next_id = 0  # 每面独立从 0 编号，对齐 DyNode 与 Dynamix 官方规范
         for ev in face_events.get(face, []):
             if ev["type"] == "HOLD":
                 head_id = next_id

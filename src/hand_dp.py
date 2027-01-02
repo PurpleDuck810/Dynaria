@@ -219,16 +219,32 @@ class HandStateMachine:
             if cross_mask.any():
                 mask = cross_mask
 
-        # 3. 物理防误触超高速同位微纵连（V1.2.1 升级：追踪近 105ms 全部蓝键含多押，彻底消除 210+ BPM 粘手微纵连）
-        if note_type == "NORMAL" and not allow_jack:
+        # 3. 物理防误触高速微纵连 + 硬性封杀 >=3 连快速短纵（即使 CHORDJACK 也绝不出 3+ 连高速打桩！）
+        no_3jack_mask = np.ones(NUM_POS_BINS, dtype=bool)
+        if note_type == "NORMAL":
+            # 检查最近 185ms 内是否已经出现连续 2 颗同位蓝键（|b1 - b2| <= 2），若是则强制禁止第 3 颗继续同位！
+            recent_185 = [(rt, rb) for rt, rb in self.recent_taps if 0.015 < (t_now - rt) <= 0.185]
+            if len(recent_185) >= 2:
+                last_t1, last_b1 = recent_185[-1]
+                last_t2, last_b2 = recent_185[-2]
+                if abs(last_b1 - last_b2) <= 2 and (last_t1 - last_t2) <= 0.185:
+                    lo_3 = max(0, min(last_b1, last_b2) - 3)
+                    hi_3 = min(NUM_POS_BINS, max(last_b1, last_b2) + 4)
+                    no_3jack_mask[lo_3:hi_3] = False
+                    if (mask & no_3jack_mask).any():
+                        mask &= no_3jack_mask
+
+            # 常规防高速微纵连（V1.2.4：同手放宽至 155ms，跨手放宽至 125ms；CHORDJACK 也严禁 <100ms 粘手微纵）
+            same_win = 0.100 if allow_jack else 0.155
+            any_win = 0.095 if allow_jack else 0.125
             dt_same = t_now - self.last_time[hand]
-            if 0.015 < dt_same < 0.130 and self.last_note_type[hand] == "NORMAL":
+            if 0.015 < dt_same < same_win and self.last_note_type[hand] == "NORMAL":
                 pb = self.pos_bin[hand]
                 jack_mask = mask.copy()
                 jack_mask[max(0, pb - 3) : min(NUM_POS_BINS, pb + 4)] = False
                 if jack_mask.any():
                     mask = jack_mask
-            recent_close = [rb for rt, rb in self.recent_taps if 0.015 < (t_now - rt) < 0.105]
+            recent_close = [rb for rt, rb in self.recent_taps if 0.015 < (t_now - rt) < any_win]
             if recent_close:
                 jack_any_mask = mask.copy()
                 for ab in recent_close:
@@ -248,11 +264,14 @@ class HandStateMachine:
             if (mask & speed_mask).any():
                 mask &= speed_mask
 
-        # 兜底：若约束过严导致全 False，优先保留「不撞活跃黄条 + 不撞同帧音符」硬底线
+        # 兜底：若约束过严导致全 False，优先保留「不撞活跃黄条 + 不撞同帧音符 + 禁 3+ 连高速纵连」硬底线
         if not mask.any():
-            fallback = hold_hard_mask & chord_hard_mask
+            fallback = hold_hard_mask & chord_hard_mask & no_3jack_mask
             if fallback.any():
                 return fallback
+            fallback2 = hold_hard_mask & chord_hard_mask
+            if fallback2.any():
+                return fallback2
             if chord_hard_mask.any():
                 return chord_hard_mask
             mask[:] = True
@@ -279,7 +298,7 @@ class HandStateMachine:
         self.last_any_time = t_now
         self.last_any_type = "HOLD" if is_hold else note_type
         if (not is_hold) and note_type == "NORMAL":
-            self.recent_taps = [(rt, rb) for rt, rb in self.recent_taps if (t_now - rt) <= 0.120]
+            self.recent_taps = [(rt, rb) for rt, rb in self.recent_taps if (t_now - rt) <= 0.220]
             self.recent_taps.append((t_now, pos_bin))
         if is_hold:
             self.hold_until[hand] = max(self.hold_until[hand], end_sec - 0.02)

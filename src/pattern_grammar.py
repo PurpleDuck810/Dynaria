@@ -362,12 +362,13 @@ def plan_inference_grammar_sequence(
         else:
             gi += 1
 
-    # 2. 按每 2 小节窗口自然轮换无轨织体（避免整首曲子千篇一律）
+    # 2. 按每 2 小节窗口自然轮换无轨织体（V1.2.4：均衡轮换，STAIRCASE 占比从 50% 降至 20%，专治 Hypertrance 全写楼梯水谱）
     melody_cycle = [
-        GRAMMAR_TO_ID["STAIRCASE"],
         GRAMMAR_TO_ID["STREAM_SS"],
-        GRAMMAR_TO_ID["ROLL_INOUT"],
+        GRAMMAR_TO_ID["TECH_BROKEN"],
         GRAMMAR_TO_ID["STAIRCASE"],
+        GRAMMAR_TO_ID["JUMPSTREAM"],
+        GRAMMAR_TO_ID["ROLL_INOUT"],
     ]
     mel_i = 0
 

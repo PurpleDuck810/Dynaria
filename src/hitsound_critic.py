@@ -394,16 +394,18 @@ def apply_hitsound_critic_to_skeleton(
             new_groups.setdefault(st, []).extend(evs)
             continue
 
-        # 判断是否处于连续等距 1/16 连打流中间，或是否为紧邻 ±1 格双触发重影
+        # 判断是否处于连续等距 1/16 或 1/12 连打流中间，或是否为紧邻 ±1 格双触发重影
         in_steady_16th = ((st - 3) in occupied) and ((st + 3) in occupied)
+        in_steady_12th = ((st - 4) in occupied) and ((st + 4) in occupied)
+        in_steady_run = in_steady_16th or in_steady_12th
         is_flam_neighbor = ((st - 1) in occupied) or ((st + 1) in occupied)
 
         # 决策 A：双证去空敲鬼键（DELETE）
-        # - 绝不在均匀 1/16 连打流中间挖空；
+        # - 绝不在均匀 1/16 或 1/12 三连音流中间挖空；
         # - 紧邻 ±1 格双触发重影可直接高置信剪除；
         # - 普通孤立拍须「阶段一本身偏擦边 (<0.62) + 听审高确信删鬼 (>=delete_th)」双证一致才剪除
         can_delete = False
-        if not in_steady_16th and not is_chord:
+        if not in_steady_run and not is_chord:
             if is_flam_neighbor and p_del >= max(0.80, delete_th - 0.04) and (p_del - p_keep) >= 0.25 and p_s1 < 0.78:
                 can_delete = True
             elif p_del >= delete_th and (p_del - p_keep) >= 0.30 and p_s1 < 0.62:
@@ -414,10 +416,10 @@ def apply_hitsound_critic_to_skeleton(
             continue
 
         # 决策 B：消重影错格吸附（SHIFT_LEFT -1 / SHIFT_RIGHT +1）
-        # 绝不拆散均匀 1/16 连打流，仅对孤立错拍执行合法格点吸附
+        # 绝不拆散均匀 1/16 或 1/12 连打流，仅对孤立错拍执行合法格点吸附
         best_dir = 0
         best_sp = 0.0
-        if not in_steady_16th:
+        if not in_steady_run:
             if p_sl >= snap_th and p_sl >= p_sr and (p_sl - p_keep) >= 0.22:
                 best_dir = -1
                 best_sp = p_sl
@@ -466,6 +468,21 @@ def apply_hitsound_critic_to_skeleton(
     if miss_th < 0.99 and front_type_probs is not None:
         final_occ = set(new_groups.keys())
         chain_steps = {k for k, evs in new_groups.items() if any(e["type_id"] == 1 for e in evs)}
+        # V1.2.4 整小节三连音拍型互斥锁：防止在三连音乐句内把 Bells/背景直拍 1/8 混插进 1/12 羽管键琴流
+        n_bars_tot = max(1, (t_len + grid_div - 1) // grid_div)
+        bar_trip_cnt = np.zeros(n_bars_tot, dtype=np.int32)
+        if grid_div == 48:
+            for k in final_occ:
+                if (k % 4 == 0) and (k % 12 != 0):
+                    b_i = min(n_bars_tot - 1, k // grid_div)
+                    bar_trip_cnt[b_i] += 1
+        triplet_locked_bars = set()
+        for b_i in range(n_bars_tot):
+            if bar_trip_cnt[b_i] >= 3:
+                triplet_locked_bars.add(b_i)
+            elif b_i > 0 and b_i + 1 < n_bars_tot and bar_trip_cnt[b_i - 1] >= 4 and bar_trip_cnt[b_i + 1] >= 4:
+                triplet_locked_bars.add(b_i)
+
         s1_floor = max(0.22, float(stage1_th) * 0.65)
         for st in range(2, t_len - 2):
             if skip_miss_mask is not None and st < len(skip_miss_mask) and bool(skip_miss_mask[st]):
@@ -474,10 +491,13 @@ def apply_hitsound_critic_to_skeleton(
                 continue
             if not _is_legal_musical_step(st, grid_div):
                 continue
-            # 同拍（12格）防 1/16 与 1/12 冲突插队
+            # 同拍（12格）+ 整小节防 1/16、1/8 与 1/12 冲突插队
             if grid_div == 48:
                 q_base = (st // 12) * 12
                 m12 = st % 12
+                b_cur = min(n_bars_tot - 1, st // grid_div)
+                if (m12 in (3, 6, 9)) and (b_cur in triplet_locked_bars):
+                    continue
                 q_has_trip = ((q_base + 4) in final_occ) or ((q_base + 8) in final_occ)
                 q_has_16th = ((q_base + 3) in final_occ) or ((q_base + 9) in final_occ)
                 if (m12 in (3, 6, 9)) and q_has_trip:

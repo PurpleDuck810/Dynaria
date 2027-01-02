@@ -57,6 +57,7 @@ from src.pattern_grammar import detect_buildup_bars, plan_inference_grammar_sequ
 from src.side_decode import (
     apply_dual_mixer_front_relief,
     apply_front_side_handshake,
+    apply_single_mixer_hand_relief,
     decode_crash_side_events,
     decode_v07_sides,
     shape_dual_mixer_choreography,
@@ -514,19 +515,33 @@ def _generate(
                 f"剪除孤立突袭/锁手滑键={dm_relief['isolated_sim_pruned'] + dm_relief['mixer_handlock_pruned']}颗 | "
                 f"正面领地避让={dm_relief['front_territory_clamped']}颗"
             )
+    elif (config.left_region == "MIXER") ^ (config.right_region == "MIXER"):
+        front_events, sm_relief = apply_single_mixer_hand_relief(
+            front_events, left_events, right_events,
+            left_region=config.left_region, right_region=config.right_region, bpm=bpm,
+        )
+        if any(sm_relief.values()):
+            log(
+                f"[单侧MIXER单手减压] 锁手滑键剪除={sm_relief['mixer_handlock_pruned']} | "
+                f"双押释压={sm_relief['front_chord_relieved']} | "
+                f"空手领地避让={sm_relief['front_territory_clamped']} | "
+                f"超负荷蓝流转红滑={sm_relief['single_hand_streams_slid']}段"
+            )
     front_events, hs_stats = apply_front_side_handshake(
         front_events, left_events, right_events,
         front_type_probs=preds["front_type"], grid_div=grid_div,
     )
     front_events, craft_stats = apply_human_charting_polish(
         front_events, left_events, right_events,
-        stem_feats_raw=stem_feats_raw, grid_div=grid_div,
+        stem_feats_raw=stem_feats_raw, mert_feats=mert_feats, grid_div=grid_div,
         left_region=config.left_region, right_region=config.right_region,
     )
     if any(craft_stats.values()):
         log(
-            f"[人工手法精修] 乐句镜像呼应={craft_stats['mirrored_phrases']}段({craft_stats['mirrored_notes']}颗) | "
-            f"正侧双押宽键暗示={craft_stats['accent_wide_side']} | 强拍大小键={craft_stats['accent_wide_downbeat']}"
+            f"[人工手法精修] 跨段主题复现={craft_stats['global_motif_echoes']}段 | "
+            f"相邻镜像={craft_stats['mirrored_phrases']}段({craft_stats['mirrored_notes']}颗) | "
+            f"正侧双押宽键={craft_stats['accent_wide_side']} | 强拍大小键={craft_stats['accent_wide_downbeat']} | "
+            f"尾奏收束清理={craft_stats['ending_strays_pruned']}"
         )
     front_events, hold_polish_stats = polish_front_holds(front_events, bpm=bpm)
     if any(hold_polish_stats.values()):
@@ -565,6 +580,27 @@ def _predict_onsets(
         o_rms_bar = np.array([float(stem_feats_raw[b * grid_div : min(num_steps, (b + 1) * grid_div), 3, 65].mean()) for b in range(max_bar)])
         d_p90 = max(float(np.percentile(d_rms_bar, 90)), 1e-4)
         pure_tbars = [b for b in raw_tbars if 0 <= b < max_bar and not (d_rms_bar[b] >= 0.62 * d_p90 and d_rms_bar[b] > 0.70 * o_rms_bar[b])]
+        # V1.2.4 三连音乐句断档补桥：若前后小节均为三连音，但中间 1~3 小节因 Bells/背景音混叠漏检，
+        # 检测中间小节 other 瞬态在 1/12 格点能量是否优于 1/16 格点，若是则无缝桥接纳入 1.5x 通道
+        if len(pure_tbars) >= 2:
+            bridged = set(pure_tbars)
+            o_ons_all = stem_feats_raw[:, 3, 64].astype(np.float32)
+            for idx_b in range(len(pure_tbars) - 1):
+                b_l, b_r = pure_tbars[idx_b], pure_tbars[idx_b + 1]
+                if 1 < (b_r - b_l) <= 4:
+                    for bm in range(b_l + 1, b_r):
+                        if d_rms_bar[bm] >= 0.68 * d_p90 and d_rms_bar[bm] > 0.78 * o_rms_bar[bm]:
+                            continue
+                        st_m = bm * grid_div
+                        ed_m = min(num_steps, st_m + grid_div)
+                        if ed_m - st_m < grid_div:
+                            continue
+                        seg_o = o_ons_all[st_m:ed_m]
+                        e12 = float(seg_o[[k for k in range(0, grid_div, 4) if k % 12 != 0]].mean())
+                        e16 = float(seg_o[[k for k in range(0, grid_div, 3) if k % 12 != 0]].mean())
+                        if e12 >= e16 * 0.90:
+                            bridged.add(bm)
+            pure_tbars = sorted(bridged)
         if len(pure_tbars) >= 2:
             v_sec_per_bar = sec_per_bar * (2.0 / 3.0)
             v_b1 = min(int(np.ceil(max_bar * 1.5)), int(np.ceil((pure_tbars[-1] + 1) * 1.5)) + 6)
@@ -611,6 +647,7 @@ def _predict_onsets(
         v_fh = v_preds["front_hold"]
         v_fc = v_preds["front_chord"]
         v_len = v_ft.shape[0]
+        o_midi_set_v = set(midi_ctx.get("other_onset_steps", ())) if midi_ctx is not None else set()
         pure_trip_step_mask = np.zeros(num_steps, dtype=bool)
         for tb in virtual_trip_pack["pure_tbars"]:
             s0 = tb * grid_div
@@ -635,7 +672,10 @@ def _predict_onsets(
                         best_i = lo_v + int(np.argmax(1.0 - v_ft[lo_v:hi_v, 0]))
                         tp_sel = v_ft[best_i].copy()
                         p_sel = 1.0 - float(tp_sel[0])
-                        if config.difficulty >= 13.5 and 0.24 <= p_sel < 0.44:
+                        # 若 MIDI other 轨独立印证该 1/12 拍点有真实羽管键琴/旋律起音，即使被 Bells 长音部分掩蔽也放宽至 0.12 抬升
+                        has_midi_12 = any((st_orig + d) in o_midi_set_v for d in (-1, 0, 1))
+                        floor_p = 0.12 if has_midi_12 else 0.24
+                        if config.difficulty >= 13.5 and floor_p <= p_sel < 0.44:
                             scale_up = 0.44 / max(p_sel, 1e-4)
                             tp_sel[1:] *= scale_up
                             tp_sel[0] = max(0.0, 1.0 - float(tp_sel[1:].sum()))
@@ -920,6 +960,7 @@ def _decode_sides(
         two_finger_mode=two_finger_mode,
         max_total_fingers=config.finger_limit,
         start_bar_filter=config.start_bar, end_bar_filter=config.end_bar,
+        stem_feats_raw=stem_feats_raw,
     )
     # MIXER 音高/频谱质心驱动动态大滑轨 + V1.2 人声自适应主旋律音高曲线（人声段跟唱排键）
     left_events, l_mix_stats = shape_mixer_anti_afk_trajectories(

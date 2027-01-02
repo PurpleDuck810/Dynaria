@@ -159,6 +159,57 @@ class InferenceTests(unittest.TestCase):
         n_25 = next(e for e in out if abs(e["time"] - 2.5) < 1e-4)
         self.assertAlmostEqual((n_05["pos"] + 0.5 * n_05["wid"]) + (n_25["pos"] + 0.5 * n_25["wid"]), 5.0, places=2)
 
+    def test_v124_pad_continuous_mixer_grid_and_xml_ids(self):
+        from scripts.generate import write_cmap_xml
+        from src.side_decode import _slot5_probs_to_continuous_pad_pos, shape_mixer_anti_afk_trajectories
+
+        # 1. 侧面 PAD 连续期望高度产出多样且对齐 0.1/0.05 栅格的位置
+        heights = set()
+        for a in np.linspace(0.0, 1.0, 11):
+            p = np.array([1.0 - a, 0.5, 0.3, 0.5, a], dtype=np.float32)
+            pos_q, c_q = _slot5_probs_to_continuous_pad_pos(p, 2.0, None, 12, audio_y_norm=float(a))
+            heights.add(c_q)
+            self.assertAlmostEqual(pos_q * 20.0, round(pos_q * 20.0), places=3)
+        self.assertGreaterEqual(len(heights), 6)
+
+        # 2. MIXER 滑轨全部落在 0.05 栅格上
+        mix_evs = [{"type": "CHAIN", "time": 1.0 + i * 0.0625, "end_time": 1.0 + i * 0.0625, "pos": 1.75, "wid": 1.5} for i in range(6)]
+        shaped, _ = shape_mixer_anti_afk_trajectories(mix_evs, "MIXER", None)
+        for ev in shaped:
+            self.assertAlmostEqual(ev["pos"] * 20.0, round(ev["pos"] * 20.0), places=3)
+
+        # 3. XML 每面 m_id 从 0 独立编号
+        with tempfile.TemporaryDirectory() as td:
+            xp = Path(td) / "ids.xml"
+            write_cmap_xml(
+                xp, "test", 180.0, 0.0, "MIXER", "PAD",
+                {
+                    "front": [{"type": "NORMAL", "time": 1.0, "pos": 1.5, "wid": 1.0}],
+                    "left": [{"type": "CHAIN", "time": 1.0, "pos": 1.5, "wid": 1.5}],
+                    "right": [{"type": "NORMAL", "time": 1.0, "pos": 1.5, "wid": 2.0}],
+                },
+            )
+            root = ET.fromstring(xp.read_bytes())
+            for tag in ("m_notes", "m_notesLeft", "m_notesRight"):
+                first_id = int(root.find(f"{tag}/m_notes/CMapNoteAsset/m_id").text)
+                self.assertEqual(first_id, 0)
+
+    def test_v124_single_mixer_hand_relief(self):
+        from src.side_decode import apply_single_mixer_hand_relief
+
+        # 左 MIXER 连续占手期间，正面出现最左沿蓝键 + 4 连超负荷 1/16 单蓝流 -> 领地避让 + 自动转蓝起红滑
+        left = [{"type": "CHAIN", "time": 2.0 + i * 0.0625, "end_time": 2.0 + i * 0.0625, "pos": 1.5, "wid": 1.5} for i in range(6)]
+        front = [
+            {"type": "NORMAL", "time": 2.0 + i * 0.0625, "end_time": 2.0 + i * 0.0625, "pos": 0.2, "wid": 1.0}
+            for i in range(5)
+        ]
+        out, st = apply_single_mixer_hand_relief(front, left, [], "MIXER", "PAD", bpm=180.0)
+        self.assertGreaterEqual(st["front_territory_clamped"], 1)
+        self.assertEqual(st["single_hand_streams_slid"], 1)
+        self.assertEqual(out[0]["type"], "NORMAL")
+        self.assertTrue(all(e["type"] == "CHAIN" for e in out[1:]))
+        self.assertTrue(all((e["pos"] + 0.5 * e["wid"]) >= 1.65 for e in out))
+
     def test_cache_hit_does_not_recompute(self):
         with tempfile.TemporaryDirectory() as folder:
             cache = AudioCache(Path(folder), Path(folder) / "features.npz")

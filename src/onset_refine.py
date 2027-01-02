@@ -710,11 +710,14 @@ def refine_v05_skeleton(
                             last_hold_end_bar = end_bar
                             break
 
-        # 清理长条延伸期间误采的低起音单点（保留伴奏强拍与多押）
+        # 清理长条延伸期间误采的低起音单点（保留伴奏强拍、多押与 1/12 三连音颗粒）
         if sustain_ranges:
             for hb_s, hb_e in sustain_ranges:
                 for mb in list(kept_map.keys()):
                     if hb_s + 0.02 < mb < hb_e - 0.02:
+                        is_pure_12 = abs(mb * 12.0 - round(mb * 12.0)) < 0.04 and abs(mb * 4.0 - round(mb * 4.0)) > 0.08
+                        if is_pure_12:
+                            continue
                         mevs = kept_map[mb]
                         if len(mevs) == 1 and mevs[0]["type_id"] == 0 and local_mix_onset_at(mb) < 0.72:
                             del kept_map[mb]
@@ -1094,26 +1097,30 @@ def apply_human_charting_polish(
     left_events: List[Dict],
     right_events: List[Dict],
     stem_feats_raw: Optional[np.ndarray] = None,
+    mert_feats: Optional[np.ndarray] = None,
     grid_div: int = 48,
     left_region: str = "PAD",
     right_region: str = "PAD",
 ) -> Tuple[List[Dict], Dict[str, int]]:
-    """V1.2.3 人工谱师手感精修（融合《a truth seeker》《AI[UE]OON》《偏愛》《422》《Alb》经典技巧，零重训）：
+    """V1.2.4 人工谱师手感与宏观结构精修（零重训）：
 
-    1. 重复乐句镜像呼应（Mirror Phrase Echo — 源自 AI[UE]OON / #1f1e33 / Alb）：
-       扫描相邻 2 小节乐句 [b, b+2) 与 [b+2, b+4)；当声学 Chroma 相似度 >=0.84 且正面节奏型高度重合
-       （Jaccard >=0.72）时，将后 2 小节做左右镜像（center -> 5.0 - center），显著提升美观度与对称呼应感
-       （严格校验零碰撞与不侵犯单侧滑板领地，不安全则原样保留）；
-    2. 大小键重音层次与正侧双押视觉暗示（Dynamic Front Accent Widths — 源自 a truth seeker / 偏愛 / 422）：
-       - 正面单蓝键与侧面 PAD/MIXER 同刻重拍组合时，适度加宽至 wid=1.35 强化「正侧双押」读谱识别；
-       - 整小节/半小节高能重音单蓝键加宽至 wid=1.35 / 1.25 形成清晰大小键层次；
-       - 严格保证零同拍/黄条碰撞，高速 1/16 流保持 wid=1.0，全谱宽键占比温和收敛在 ~8~13%。
+    1. 全曲跨大段落主题记忆复现（Global Motif Memory）：
+       用 2 小节 MERT+Chroma 指纹矩阵检索跨段落重复副歌（相距 >=8 小节，声学相似度 >=0.91，节奏 Jaccard >=0.72），
+       将前半曲标志性布局迁移至后半曲并交替做左右镜像变奏，赋予整张谱宏观主题呼应；
+    2. 相邻 2 小节重复乐句镜像呼应（Adjacent Mirror Phrase Echo）：
+       [b, b+2) 与 [b+2, b+4) 高度一致时做左右镜像；
+    3. 大小键重音层次与正侧双押视觉暗示（Dynamic Front Accent Widths）：
+       正侧同刻与整/半小节高能重拍温和加宽（1.25 / 1.35 / 1.40），高速流保持 1.0；
+    4. 尾奏干净收束（Ending Finale）：
+       清理尾奏混响淡出期的零星孤立弱蓝键，避免拖泥带水。
     """
     stats = {
+        "global_motif_echoes": 0,
         "mirrored_phrases": 0,
         "mirrored_notes": 0,
         "accent_wide_side": 0,
         "accent_wide_downbeat": 0,
+        "ending_strays_pruned": 0,
     }
     if not front_events:
         return front_events, stats
@@ -1133,16 +1140,112 @@ def apply_human_charting_polish(
                 return True
         return False
 
+    def _rel_map(idxs: List[int], base_b: float) -> Dict[float, List[int]]:
+        mp: Dict[float, List[int]] = {}
+        for idx in idxs:
+            rel = round((float(evs[idx]["time"]) - base_b) * 48.0) / 48.0
+            mp.setdefault(rel, []).append(idx)
+        return mp
+
+    def _try_transfer_phrase(p_src: List[int], b_src: float, p_dst: List[int], b_dst: float, mirror: bool) -> int:
+        m1 = _rel_map(p_src, b_src)
+        m2 = _rel_map(p_dst, b_dst)
+        k1, k2 = set(m1.keys()), set(m2.keys())
+        inter = k1 & k2
+        union = k1 | k2
+        if not union or (len(inter) / len(union)) < 0.72:
+            return 0
+        proposals: List[Tuple[int, float]] = []
+        for rel in sorted(inter):
+            g1, g2 = m1[rel], m2[rel]
+            if len(g1) != len(g2):
+                continue
+            g1_s = sorted(g1, key=lambda idx: float(evs[idx]["pos"]))
+            g2_s = sorted(g2, key=lambda idx: float(evs[idx]["pos"]), reverse=mirror)
+            for i1, i2 in zip(g1_s, g2_s):
+                if str(evs[i1]["type"]).upper() != str(evs[i2]["type"]).upper():
+                    continue
+                w1 = float(evs[i1].get("wid", 1.0))
+                w2 = float(evs[i2].get("wid", 1.0))
+                c1 = float(evs[i1]["pos"]) + 0.5 * w1
+                c_new = (5.0 - c1) if mirror else c1
+                c_new = float(np.clip(c_new, 0.5 * w2, 5.0 - 0.5 * w2))
+                t2 = float(evs[i2]["time"])
+                hl = (left_region == "MIXER") and _side_near(l_times, t2, 0.075)
+                hr = (right_region == "MIXER") and _side_near(r_times, t2, 0.075)
+                if (hl and not hr and c_new < 1.65) or (hr and not hl and c_new > 3.35):
+                    return 0
+                proposals.append((i2, round(c_new - 0.5 * w2, 4)))
+        if len(proposals) < 5:
+            return 0
+        for i2, new_p in proposals:
+            evs[i2]["pos"] = new_p
+        return len(proposals)
+
     # ------------------------------------------------------------------
-    # 1. 重复乐句镜像呼应（2 小节 [b, b+2) -> [b+2, b+4)）
+    # 1A. 全曲跨大段落主题记忆复现（Global Motif Memory: 相距 >=8 小节）
     # ------------------------------------------------------------------
     if stem_feats_raw is not None and len(stem_feats_raw) >= grid_div * 4:
         t_len = stem_feats_raw.shape[0]
-        # 结合 Other + Vocals Chroma 计算 2 小节声学旋律相似度
         ch = 0.65 * stem_feats_raw[:, 3, 66:78].astype(np.float32) + 0.35 * stem_feats_raw[:, 2, 66:78].astype(np.float32)
         max_bar = int(math.ceil(max(float(e["time"]) for e in evs)))
+        has_mert = mert_feats is not None and len(mert_feats) >= grid_div * 4
+
+        phrase_starts = list(range(0, max(0, max_bar - 1), 2))
+        p_idxs_map: Dict[int, List[int]] = {}
+        p_fp_map: Dict[int, np.ndarray] = {}
+        for pb in phrase_starts:
+            st_p, ed_p = pb * grid_div, min(t_len, (pb + 2) * grid_div)
+            if (ed_p - st_p) < grid_div * 2:
+                continue
+            idxs = [i for i, e in enumerate(evs) if pb - 1e-4 <= float(e["time"]) < pb + 2.0 - 1e-4]
+            if not (6 <= len(idxs) <= 36):
+                continue
+            p_idxs_map[pb] = idxs
+            # 构造 2 小节拼接指纹（降采样 8 拍 Chroma + 可选 4 段 MERT 均值）
+            ch_blk = ch[st_p:ed_p].reshape(8, -1, 12).mean(axis=1).reshape(-1)
+            ch_blk = ch_blk / (float(np.linalg.norm(ch_blk)) + 1e-6)
+            if has_mert and ed_p <= len(mert_feats):
+                m_blk = mert_feats[st_p:ed_p].reshape(4, -1, mert_feats.shape[-1]).mean(axis=1).reshape(-1).astype(np.float32)
+                m_blk = m_blk / (float(np.linalg.norm(m_blk)) + 1e-6)
+                fp = np.concatenate([0.55 * ch_blk, 0.45 * m_blk], axis=0)
+            else:
+                fp = ch_blk
+            p_fp_map[pb] = fp / (float(np.linalg.norm(fp)) + 1e-6)
+
+        global_transferred = set()
+        echo_toggle = 0
+        for pb2 in sorted(p_fp_map.keys()):
+            if pb2 < 8:
+                continue
+            best_src = None
+            best_sim = 0.91
+            v2 = p_fp_map[pb2]
+            for pb1 in sorted(p_fp_map.keys()):
+                if pb2 - pb1 < 8:
+                    break
+                sim = float(np.dot(p_fp_map[pb1], v2))
+                if sim > best_sim:
+                    best_sim = sim
+                    best_src = pb1
+            if best_src is not None:
+                # 偶数次做左右镜像变奏，奇数次忠实复现（增强跨段落记忆点）
+                use_mirror = (echo_toggle % 2 == 0)
+                moved = _try_transfer_phrase(p_idxs_map[best_src], float(best_src), p_idxs_map[pb2], float(pb2), mirror=use_mirror)
+                if moved > 0:
+                    stats["global_motif_echoes"] += 1
+                    stats["mirrored_notes"] += moved
+                    global_transferred.add(pb2)
+                    echo_toggle += 1
+
+        # ------------------------------------------------------------------
+        # 1B. 相邻 2 小节重复乐句镜像呼应（[b, b+2) -> [b+2, b+4)）
+        # ------------------------------------------------------------------
         b = 0
         while b + 4 <= max_bar:
+            if (b + 2) in global_transferred:
+                b += 2
+                continue
             st1, ed1 = b * grid_div, min(t_len, (b + 2) * grid_div)
             st2, ed2 = (b + 2) * grid_div, min(t_len, (b + 4) * grid_div)
             if (ed1 - st1) < grid_div * 2 or (ed2 - st2) < grid_div * 2:
@@ -1154,66 +1257,38 @@ def apply_human_charting_polish(
             if sim < 0.84:
                 b += 2
                 continue
-
             p1_idxs = [i for i, e in enumerate(evs) if b - 1e-4 <= float(e["time"]) < b + 2.0 - 1e-4]
             p2_idxs = [i for i, e in enumerate(evs) if b + 2.0 - 1e-4 <= float(e["time"]) < b + 4.0 - 1e-4]
             if not (6 <= len(p1_idxs) <= 32 and 6 <= len(p2_idxs) <= 32):
                 b += 2
                 continue
-
-            # 按相对小节偏移聚合节奏型，校验 Jaccard >= 0.72
-            def _rel_map(idxs: List[int], base_b: float) -> Dict[float, List[int]]:
-                mp: Dict[float, List[int]] = {}
-                for idx in idxs:
-                    rel = round((float(evs[idx]["time"]) - base_b) * 48.0) / 48.0
-                    mp.setdefault(rel, []).append(idx)
-                return mp
-
-            m1 = _rel_map(p1_idxs, float(b))
-            m2 = _rel_map(p2_idxs, float(b + 2))
-            k1, k2 = set(m1.keys()), set(m2.keys())
-            inter = k1 & k2
-            union = k1 | k2
-            if not union or (len(inter) / len(union)) < 0.72:
-                b += 2
-                continue
-
-            # 预演镜像方案并校验：绝不破坏单侧 MIXER 领地（双 MIXER 下左滑板活跃期正面不闯左沿）
-            proposals: List[Tuple[int, float]] = []
-            safe = True
-            for rel in sorted(inter):
-                g1, g2 = m1[rel], m2[rel]
-                if len(g1) != len(g2):
-                    continue
-                # 镜像时按原左→右顺序映射到新右→左顺序
-                g1_sorted = sorted(g1, key=lambda idx: float(evs[idx]["pos"]))
-                g2_sorted = sorted(g2, key=lambda idx: float(evs[idx]["pos"]), reverse=True)
-                for i1, i2 in zip(g1_sorted, g2_sorted):
-                    if str(evs[i1]["type"]).upper() != str(evs[i2]["type"]).upper():
-                        continue
-                    w1 = float(evs[i1].get("wid", 1.0))
-                    w2 = float(evs[i2].get("wid", 1.0))
-                    c1 = float(evs[i1]["pos"]) + 0.5 * w1
-                    c_mir = float(np.clip(5.0 - c1, 0.5 * w2, 5.0 - 0.5 * w2))
-                    t2 = float(evs[i2]["time"])
-                    # 若当前处于单侧 MIXER 活跃期，避免把正面镜像进该侧禁区
-                    hl = (left_region == "MIXER") and _side_near(l_times, t2, 0.075)
-                    hr = (right_region == "MIXER") and _side_near(r_times, t2, 0.075)
-                    if (hl and not hr and c_mir < 1.65) or (hr and not hl and c_mir > 3.35):
-                        safe = False
-                        break
-                    proposals.append((i2, round(c_mir - 0.5 * w2, 4)))
-                if not safe:
-                    break
-
-            if safe and len(proposals) >= 5:
-                for i2, new_p in proposals:
-                    evs[i2]["pos"] = new_p
+            moved = _try_transfer_phrase(p1_idxs, float(b), p2_idxs, float(b + 2), mirror=True)
+            if moved > 0:
                 stats["mirrored_phrases"] += 1
-                stats["mirrored_notes"] += len(proposals)
-                b += 4  # 跳至下一组 4 小节，防止连续镜像把第 3 段又翻回原位
+                stats["mirrored_notes"] += moved
+                b += 4
                 continue
             b += 2
+
+    # ------------------------------------------------------------------
+    # 1C. 尾奏干净收束（Ending Finale：剔除混响淡出期的零星孤立弱蓝键）
+    # ------------------------------------------------------------------
+    if stem_feats_raw is not None and len(stem_feats_raw) >= grid_div * 8 and len(evs) >= 16:
+        rms_all_e = stem_feats_raw[:, :, 65].mean(axis=1).astype(np.float32)
+        p90_e = max(float(np.percentile(rms_all_e, 90)), 1e-4)
+        last_bar_f = float(evs[-1]["time"])
+        while len(evs) >= 8:
+            tail_ev = evs[-1]
+            tb_tail = float(tail_ev["time"])
+            if (last_bar_f - tb_tail) > 1.5 or str(tail_ev["type"]).upper() != "NORMAL":
+                break
+            dt_prev = tb_tail - float(evs[-2]["time"])
+            st_tail = int(np.clip(round(tb_tail * grid_div), 0, len(rms_all_e) - 1))
+            if dt_prev >= 0.35 and float(rms_all_e[st_tail]) < 0.22 * p90_e:
+                evs.pop()
+                stats["ending_strays_pruned"] += 1
+            else:
+                break
 
     # ------------------------------------------------------------------
     # 2. 大小键重音层次与正侧双押视觉暗示（目标全谱宽蓝键 ~8~13%）
@@ -1485,6 +1560,51 @@ def polish_front_holds(
                 stats["relay_holds_broken"] += 1
         else:
             streak = 1
+
+    # 4. V1.2.4 全谱终审防高速微纵连（<108ms 2连微纵如 210BPM 71ms/95ms）与 >=3 连快速短纵（<=175ms）：
+    #    同时覆盖阶段二、跨段镜像迁移与领地避让后可能偶发的同位粘手纵连，保障实际游玩丝滑不卡手
+    norm_idxs = [i for i, e in enumerate(evs) if str(e["type"]).upper() == "NORMAL"]
+    if len(norm_idxs) >= 2:
+        max_2fast_bar = 0.108 / sec_per_bar
+        max_3jack_bar = 0.175 / sec_per_bar
+        j_streak = [norm_idxs[0]]
+        for k_i in range(1, len(norm_idxs)):
+            idx_cur = norm_idxs[k_i]
+            idx_prev = j_streak[-1]
+            dt_b = float(evs[idx_cur]["time"]) - float(evs[idx_prev]["time"])
+            c_cur = float(evs[idx_cur]["pos"]) + 0.5 * float(evs[idx_cur].get("wid", 1.0))
+            c_prev = float(evs[idx_prev]["pos"]) + 0.5 * float(evs[idx_prev].get("wid", 1.0))
+            is_fast_2jack = (0.012 < dt_b <= max_2fast_bar) and (abs(c_cur - c_prev) <= 0.50)
+            is_close_cont = (0.012 < dt_b <= max_3jack_bar) and (abs(c_cur - c_prev) <= 0.42)
+            if is_close_cont:
+                j_streak.append(idx_cur)
+            else:
+                j_streak = [idx_cur]
+
+            if is_fast_2jack or len(j_streak) >= 3:
+                ev_j = evs[idx_cur]
+                wj = float(ev_j.get("wid", 1.0))
+                tj = float(ev_j["time"])
+                shifts = (-1.1, 1.1, -1.5, 1.5, -0.8, 0.8) if c_cur >= 2.5 else (1.1, -1.1, 1.5, -1.5, 0.8, -0.8)
+                for dx in shifts:
+                    cand_c = float(np.clip(c_cur + dx, 0.5 * wj, 5.0 - 0.5 * wj))
+                    if abs(cand_c - c_prev) < 0.65:
+                        continue
+                    cand_p = round(round((cand_c - 0.5 * wj) * 10.0) / 10.0, 4)
+                    clash = any(
+                        m != idx_cur
+                        and (
+                            abs(float(evs[m]["time"]) - tj) <= 0.015
+                            or (str(evs[m]["type"]).upper() == "HOLD" and float(evs[m]["time"]) - 0.015 <= tj <= float(evs[m].get("end_time", evs[m]["time"])) + 0.045)
+                        )
+                        and max(cand_p, float(evs[m]["pos"]) - 0.06) < min(cand_p + wj, float(evs[m]["pos"]) + float(evs[m].get("wid", 1.0)) + 0.06)
+                        for m in range(len(evs))
+                    )
+                    if not clash:
+                        ev_j["pos"] = cand_p
+                        j_streak = [idx_cur]
+                        stats["hold_accomp_jacks_broken"] += 1
+                        break
 
     return evs, stats
 
@@ -1873,7 +1993,7 @@ def cleanup_chain_sandwiches(
             for gk in range(gi + 1, gj):
                 ev_r = evs[groups[gk][0]]
                 ev_r["type"] = "CHAIN"
-                ev_r["wid"] = max(1.1, float(ev_r.get("wid", 1.0)))
+                ev_r["wid"] = max(1.0, float(ev_r.get("wid", 1.0)))
                 nxt = cur_x + dir_s * 0.55
                 if nxt > 4.0:
                     dir_s = -1.0
@@ -2103,7 +2223,7 @@ def enhance_chain_mechanics_and_climax_relief(
                 and (g_times[gi] - g_times[gi - 1]) <= 0.078
                 and any(evs[k]["type"] == "NORMAL" for k in groups[gi - 1])
             )
-            if run_len >= 4 or has_chord_anchor:
+            if run_len >= 5 or has_chord_anchor:
                 mid_g = (gi + gj) // 2
                 prog = float(g_times[mid_g] / max(max_bar, 1.0))
                 tap_nps = float(local_tap_nps[gi:gj].mean())
@@ -2121,20 +2241,20 @@ def enhance_chain_mechanics_and_climax_relief(
                         candidates.append((score, gi, gj))
             gi = gj
 
-        # 按优先级挑出最需要 Tap 减负的流，同时保持段落间距（至少隔 0.80 小节，防止全曲变红键）
+        # 按优先级挑出最需要 Tap 减负的流，同时保持段落间距（至少隔 1.00 小节，打破固定模板重复感）
         candidates.sort(key=lambda x: x[0], reverse=True)
         converted_bars: List[float] = []
-        max_converts = max(4, min(16, int(math.ceil(len(candidates) * 0.60))))
+        max_converts = max(3, min(12, int(math.ceil(len(candidates) * 0.50))))
         for _, g0, g1 in candidates:
             if stats["climax_runs_converted"] >= max_converts:
                 break
             t_start = float(g_times[g0])
-            if any(abs(t_start - cb) < 0.80 for cb in converted_bars):
+            if any(abs(t_start - cb) < 1.00 for cb in converted_bars):
                 continue
             run_len = g1 - g0
-            # 复刻 Dynamix 经典「蓝楼梯/双押锚点 -> 同斜率无缝接 3~5 红」：
+            # V1.2.4 打破「1蓝+4~5红」死板模板：
+            # 短流留给纯蓝交互，长流允许顺乐句自然展开 6~14 颗长弧线红链，键宽规整为 1.0 / 1.2
             if run_len == 3:
-                # 借前一颗双押蓝键作为锚点，3 颗单蓝全部顺滑转红（零孤红）
                 prev_blues = [evs[k] for k in groups[g0 - 1] if evs[k]["type"] == "NORMAL"]
                 first_x = float(evs[groups[g0][0]]["pos"])
                 anchor_ev = min(prev_blues, key=lambda b: abs(float(b["pos"]) - first_x))
@@ -2145,19 +2265,17 @@ def enhance_chain_mechanics_and_climax_relief(
             else:
                 is_side_ov = (run_len >= 5) and (_side_busy_count(float(g_times[g0]), float(g_times[g1 - 1])) >= 3)
                 if is_side_ov:
-                    # 侧板 MIXER 占手单手过载（如 Intro 左手拉 MIXER、右手连续 1/12 快打）：
-                    # 仅保留第 1 颗蓝键锚点，其余顺滑转为红链（最多 10 颗），彻底根治单手右侧 Tap 塞爆！
                     prefix_blues = 1
-                    n_red = min(10, run_len - prefix_blues)
-                elif run_len >= 7:
-                    prefix_blues = 3
-                    n_red = min(5, run_len - prefix_blues)
-                elif run_len == 6:
+                    n_red = min(14, run_len - prefix_blues)
+                elif run_len >= 10:
                     prefix_blues = 2
-                    n_red = min(5, run_len - prefix_blues)
+                    n_red = min(12, run_len - prefix_blues)
+                elif run_len >= 7:
+                    prefix_blues = 2
+                    n_red = min(8, run_len - prefix_blues)
                 else:
                     prefix_blues = 1
-                    n_red = min(5, run_len - prefix_blues)
+                    n_red = min(6, run_len - prefix_blues)
                 if n_red < 3:
                     continue
                 anchor_g = g0 + prefix_blues - 1
@@ -2182,24 +2300,25 @@ def enhance_chain_mechanics_and_climax_relief(
                     if (cand_dir > 0 and anchor_x <= 3.3) or (cand_dir < 0 and anchor_x >= 1.7):
                         dir_sign = cand_dir
 
-            # 顺着同一条直线斜率滑出（每步 Δx ≈ 0.50~0.65，边缘自然叠合，按住不抬手一划到底）
-            avail_room = (4.55 - anchor_x) if dir_sign > 0 else (anchor_x - 0.45)
-            step_dx = min(0.65, max(0.45, avail_room / max(n_red, 1)))
+            # 顺着同一条直线斜率滑出（长链自然折返，键宽统一规整至 1.0 / 1.2，告别固定 wid=1.1 印章）
+            avail_room = (4.40 - anchor_x) if dir_sign > 0 else (anchor_x - 0.60)
+            step_dx = min(0.60, max(0.40, avail_room / max(min(n_red, 6), 1)))
+            chain_w = 1.2 if n_red >= 8 else 1.0
             cur_x = anchor_x
             cur_dir = dir_sign
             for k in range(1, n_red + 1):
                 ev_r = evs[groups[anchor_g + k][0]]
                 ev_r["type"] = "CHAIN"
-                ev_r["wid"] = max(1.1, min(1.3, float(ev_r.get("wid", 1.1))))
+                ev_r["wid"] = chain_w
                 nxt_x = cur_x + cur_dir * step_dx
-                if nxt_x > 4.55:
+                if nxt_x > 4.40:
                     cur_dir = -1.0
                     nxt_x = cur_x + cur_dir * step_dx
-                elif nxt_x < 0.45:
+                elif nxt_x < 0.60:
                     cur_dir = 1.0
                     nxt_x = cur_x + cur_dir * step_dx
-                cur_x = float(np.clip(nxt_x, 0.40, 4.60))
-                ev_r["pos"] = round(cur_x, 2)
+                cur_x = float(np.clip(nxt_x, 0.50, 4.50 - chain_w))
+                ev_r["pos"] = round(round(cur_x * 10.0) / 10.0, 2)
                 stats["climax_taps_to_chains"] += 1
 
             converted_bars.append(t_start)
